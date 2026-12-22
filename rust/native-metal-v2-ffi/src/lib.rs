@@ -4482,6 +4482,30 @@ pub extern "C" fn nm_v2_link_scanout_address(
     })
 }
 
+/// The presented IOSurface holds the pixels itself again: the display must forget its companion.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_resource_unpair_ubwc_companion(
+    dev: *mut NmV2Device, ios_id: u64, ios_gen: u32, ios_kind: u16, ios_flags: u16,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || ios_id == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let token = g.root_bo_token(token_from_raw(ios_id, ios_gen, ios_kind, ios_flags));
+        match g.backend.unpair_ubwc_companion(token) {
+            Ok(()) => NM_V2_OK,
+            Err(e) => {
+                g.last_error = format!("unpair_ubwc_companion failed: {e:?}");
+                NM_V2_ERR_BACKEND
+            }
+        }
+    })
+}
+
 /// v348: Pair an imported swapchain IOSurface BO (`ios_*`) with a WC UBWC 4.0 companion BO
 /// (`comp_*`) so SM8650 DPU scans out the companion UBWC 4.0 buffer directly.
 #[unsafe(no_mangle)]

@@ -2595,6 +2595,22 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         )
     }
 
+    /// Undo `pair_ubwc_companion`: from now on the pixels are in the presented IOSurface itself again.
+    pub fn unpair_ubwc_companion(&mut self, ios_tok: NmResourceToken) -> Result<(), XnuAdrenoError> {
+        let handle = self
+            .bos
+            .get(&ios_tok.id)
+            .filter(|b| b.token == ios_tok && b.is_imported)
+            .map(|b| b.handle)
+            .ok_or(XnuAdrenoError::InvalidBoHandle)?;
+        let mut text = [0u8; NATIVE_ADRENO_ABI_METADATA_BYTES];
+        text[..4].copy_from_slice(b"LINR");
+        let req = NativeAdrenoAbiMetadata { handle, bytes: 4, reserved: 0, text };
+        self.transport
+            .call_tunnel(method::SET_METADATA, as_bytes(&req), &mut [])
+            .map(|_| ())
+    }
+
     /// Identify an IOSurface before a Metal root exists. The display needs
     /// only the physical key of its first page. Pin it for the metadata
     /// call without mapping an overlapping subrange into the GPU VM.

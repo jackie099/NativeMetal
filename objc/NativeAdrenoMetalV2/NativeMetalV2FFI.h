@@ -169,6 +169,9 @@ int32_t nm_v2_link_scanout_address(NmV2Device *dev, uint64_t address,
                                    uint16_t comp_kind, uint16_t comp_flags,
                                    uint32_t pixel_offset, uint32_t pixel_pitch,
                                    uint32_t flag_pitch, uint32_t total_bytes);
+// Undo the pairing: the presented IOSurface holds the pixels itself again.
+int32_t nm_v2_resource_unpair_ubwc_companion(NmV2Device *dev, uint64_t ios_id, uint32_t ios_gen,
+                                             uint16_t ios_kind, uint16_t ios_flags);
 int32_t nm_v2_resource_pair_ubwc_companion(NmV2Device *dev,
                                            uint64_t ios_id, uint32_t ios_gen,
                                            uint16_t ios_kind, uint16_t ios_flags,

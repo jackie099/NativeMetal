@@ -2318,7 +2318,10 @@ static inline int nm_v2_dpu_ubwc_scanout_mode(NmV2Device *dev) {
     static std::atomic<int> sCachedMode{0};
     const uint64_t nowNs = nm_v2_uptime_ns();
     const uint64_t prevNs = sLastCheckNs.load(std::memory_order_acquire);
-    if (prevNs != 0ULL && nowNs >= prevNs && (nowNs - prevNs) < 2000ULL * 1000ULL * 1000ULL) {
+    // The compositor has to go back to linear soon after the display stops to read its surfaces by itself (sleep, an error):
+    // a CPU copy of the presented IOSurface would show an old picture until then.
+    static const uint64_t sPeriodNs = nm_v2_is_window_server_proc() ? 50000000ULL : 2000000000ULL;
+    if (prevNs != 0ULL && nowNs >= prevNs && (nowNs - prevNs) < sPeriodNs) {
         return sCachedMode.load(std::memory_order_relaxed);
     }
     int val = 0;
@@ -2652,8 +2655,10 @@ static void nm_v2_sample_maybe_start(void) {
     pthread_attr_destroy(&attr);
 }
 
+static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs);
 static void nm_v2_cpuprof_on_commit(void) {
     if (!nm_v2_is_window_server_proc()) return;
+    nm_v2_ca_refresh_live_toggles(nm_v2_uptime_ns()); // Also without ca-free-wakeup, whose hook did this before.
     if (!gNmCpuProf.active.load(std::memory_order_relaxed)) {
         const uint64_t n = gNmCpuProf.pollCounter.fetch_add(1u, std::memory_order_relaxed);
         if ((n & 7u) != 0u) return;
@@ -10944,8 +10949,14 @@ static void nm_v2_register_spi_protocols(void);
     std::atomic<bool> _submittedDrawable;
     uint8_t _wsUbwcProbeAttempts;
     uint64_t _wsUbwcLastCbKey;
-    NMV2IoSurfaceRoot *_retiredWsLinearRoot;
-    NmV2ResourceInfo _retiredWsLinearRes;
+    // Display swapchain textures have two backings, the IOSurface itself (linear) and a UBWC companion. One is in use
+    // (`_iosurfaceRoot`, `_res`, ...), the other one waits here, because outstanding work may still refer to it and because the
+    // texture goes back to it when the display starts or stops to read compressed surfaces.
+    NMV2IoSurfaceRoot *_otherRoot;
+    NmV2ResourceInfo _otherRes;
+    NMV2PhysRange _otherPhysRange;
+    NSUInteger _otherBytesPerRow, _otherBytesPerImage;
+    BOOL _wsUbwcLive; // Compressed now, and must be asked before each write whether it still may be.
 }
 @property(copy, nullable) NSString *label;
 - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords;
@@ -17258,6 +17269,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     view->_gpuReadOnly = _gpuReadOnly;
     view->_isImmutableGpuRo = _isImmutableGpuRo;
     view->_wsUbwcCandidate = _wsUbwcCandidate;
+    view->_wsUbwcLive = _wsUbwcLive;
 
     uint8_t childSwiz[4]{};
     nm_v2_init_swizzle_from_channels(swizzle, childSwiz);
@@ -17407,6 +17419,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     view->_gpuReadOnly = _gpuReadOnly;
     view->_isImmutableGpuRo = _isImmutableGpuRo;
     view->_wsUbwcCandidate = _wsUbwcCandidate;
+    view->_wsUbwcLive = _wsUbwcLive;
     memcpy(view->_swizzle, _swizzle, sizeof(view->_swizzle));
     return view;
 }
@@ -17692,10 +17705,10 @@ static inline void nm_v2_cube_desc_as_layers(uint32_t *d) {
                                    _gpuRotPhysView.token_kind, _gpuRotPhysView.token_flags);
             _gpuRotPhysView = NmV2ResourceInfo{};
         }
-        if (_retiredWsLinearRes.token_id != 0 && _retiredWsLinearRes.token_id != _res.token_id) {
-            nm_v2_resource_destroy(dev, _retiredWsLinearRes.token_id, _retiredWsLinearRes.token_generation,
-                                   _retiredWsLinearRes.token_kind, _retiredWsLinearRes.token_flags);
-            _retiredWsLinearRes = {};
+        if (_otherRes.token_id != 0 && _otherRes.token_id != _res.token_id) {
+            nm_v2_resource_destroy(dev, _otherRes.token_id, _otherRes.token_generation,
+                                   _otherRes.token_kind, _otherRes.token_flags);
+            _otherRes = {};
         }
     }
     if (_ownsShadowRootRef) {
@@ -17723,12 +17736,12 @@ static inline void nm_v2_cube_desc_as_layers(uint32_t *d) {
         }
         _iosurfaceRoot = nil;
     }
-    if (_retiredWsLinearRoot) {
+    if (_otherRoot) {
         NMV2DeviceState *st = nm_v2_state(_device);
         if (st) {
-            [st _releaseIoSurfaceRoot:_retiredWsLinearRoot];
+            [st _releaseIoSurfaceRoot:_otherRoot];
         }
-        _retiredWsLinearRoot = nil;
+        _otherRoot = nil;
     }
     if (_pinnedParentTexture && _parentTexture) {
         NMV2Texture *pt = _parentTexture;
@@ -29328,6 +29341,119 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
 // before DPU presentation, and covers render, blit, and compute write paths. Non-DPU targets
 // (screencapture / ScreenCaptureKit / CGDisplayCreateImage) never appear in directSlots[], so
 // they stay 100% linear and CPU-readable.
+static NMV2Lock gWsBackingLock;
+// Swap the backing in use with the waiting one.
+static void nm_v2_ws_swap_backing(NMV2DeviceState *st, NMV2Texture *tex, uint32_t layout) {
+    if (tex->_otherRoot) std::swap(tex->_iosurfaceRoot, tex->_otherRoot); // A view has none of its own.
+    std::swap(tex->_res, tex->_otherRes);
+    std::swap(tex->_physRange, tex->_otherPhysRange);
+    std::swap(tex->_bytesPerRow, tex->_otherBytesPerRow);
+    std::swap(tex->_bytesPerImage, tex->_otherBytesPerImage);
+    tex->_layout = layout;
+    tex->_hwSampleCount = 1u;
+    tex->_cachedA740DescState.store(0u, std::memory_order_release);
+    const uint32_t oldSlot = __atomic_exchange_n(&tex->_tier2TexSlot, 0u, __ATOMIC_ACQ_REL);
+    if (oldSlot != 0u) [st _freeTier2TexSlot:oldSlot];
+}
+
+// Make `tex`, a full-size view of `baseTex`, use the backing that `baseTex` uses now.
+static bool nm_v2_ws_view_follow(NMV2DeviceState *st, NMV2Texture *tex, NMV2Texture *baseTex) {
+    if (tex == baseTex || tex->_layout == baseTex->_layout) return true;
+    if (tex->_otherRes.token_id == 0ULL) {
+        const uint16_t viewFmt = tex->_nmPixelFormat
+            ? tex->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)tex->_desc.pixelFormat);
+        NmV2ResourceInfo info{};
+        if (!baseTex->_iosurfaceRoot ||
+            nm_v2_resource_create_view_with_layout(
+                st->_dev, baseTex->_iosurfaceRoot->_res.token_id, baseTex->_iosurfaceRoot->_res.token_generation,
+                baseTex->_iosurfaceRoot->_res.token_kind, baseTex->_iosurfaceRoot->_res.token_flags,
+                NM_RES_EXTERNAL_IOSURFACE, baseTex->_layout, 0ULL, baseTex->_iosurfaceRoot->_res.size_bytes, viewFmt,
+                (uint32_t)baseTex->_desc.width, (uint32_t)baseTex->_desc.height,
+                (uint32_t)baseTex->_bytesPerRow, &info) != NM_V2_OK) {
+            return false;
+        }
+        tex->_otherRes = info;
+    }
+    tex->_otherPhysRange = baseTex->_physRange;
+    tex->_otherBytesPerRow = baseTex->_bytesPerRow;
+    tex->_otherBytesPerImage = baseTex->_bytesPerImage;
+    nm_v2_ws_swap_backing(st, tex, baseTex->_layout);
+    return true;
+}
+
+// The display no longer reads compressed surfaces: draw into the presented IOSurface itself again. The caller copies the
+// picture if the next pass does not replace all of it.
+static bool nm_v2_ws_ubwc_demote(NMV2Texture *tex) {
+    NMV2Texture *baseTex = tex;
+    while (baseTex->_parentTexture) baseTex = baseTex->_parentTexture;
+    NMV2DeviceState *st = nm_v2_state(baseTex->_device);
+    if (!st || !st->_dev || !baseTex->_desc || !baseTex->_iosurface || !baseTex->_iosurfaceRoot) return false;
+    bool moved = false;
+    NMV2_LOCK_RAW(gWsBackingLock) {
+        if (baseTex->_layout == NM_LAYOUT_UBWC_4) {
+            if (!baseTex->_otherRoot) {
+                // This texture was made after the pairing and has never had the linear backing.
+                const uint16_t fmt = baseTex->_nmPixelFormat
+                    ? baseTex->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)baseTex->_desc.pixelFormat);
+                const uint32_t w = (uint32_t)baseTex->_desc.width, h = (uint32_t)baseTex->_desc.height;
+                const uint32_t id = IOSurfaceGetID(baseTex->_iosurface);
+                const uint32_t row = (uint32_t)IOSurfaceGetBytesPerRow(baseTex->_iosurface);
+                const uint64_t base = (uint64_t)(uintptr_t)IOSurfaceGetBaseAddress(baseTex->_iosurface);
+                const uint64_t bytes = ((uint64_t)IOSurfaceGetAllocSize(baseTex->_iosurface) + 4095ULL) & ~4095ULL;
+                int32_t rc = NM_V2_OK;
+                if (!base || (base & 4095ULL) || (row & 63u) || (uint64_t)row * h > bytes) return false;
+                NMV2IoSurfaceRoot *root = [st _acquireIoSurfaceRootForDevice:baseTex->_device
+                                                                   iosurface:baseTex->_iosurface
+                                                             pageAlignedBase:base
+                                                               totalPinBytes:bytes
+                                                                 iosurfaceId:id
+                                                                 pixelFormat:fmt
+                                                                       width:w
+                                                                      height:h
+                                                                 strideBytes:row
+                                                             wantGpuReadOnly:NO
+                                                                   wantUbwc4:NO
+                                                                       outRc:&rc
+                                                            outAliasConflict:nullptr];
+                if (!root) return false;
+                NmV2ResourceInfo info{};
+                if (nm_v2_resource_create_view_with_layout(
+                        st->_dev, root->_res.token_id, root->_res.token_generation, root->_res.token_kind,
+                        root->_res.token_flags, NM_RES_EXTERNAL_IOSURFACE, NM_LAYOUT_LINEAR,
+                        0ULL, (uint64_t)row * h, fmt, w, h, row, &info) != NM_V2_OK) {
+                    [st _releaseIoSurfaceRoot:root];
+                    return false;
+                }
+                baseTex->_otherRoot = root;
+                baseTex->_otherRes = info;
+                baseTex->_otherPhysRange = nm_v2_make_phys_range(id, 0ULL, base, 0ULL, (uint64_t)row * h, NO);
+                nm_v2_inherit_iosurface_root_vmobj(baseTex->_otherPhysRange, root);
+                baseTex->_otherBytesPerRow = row;
+                baseTex->_otherBytesPerImage = (NSUInteger)row * h;
+            }
+            NMV2IoSurfaceRoot *linear = baseTex->_otherRoot;
+            // From here on the display must read the surface itself. This frame's buffer is not on the screen, so there is
+            // no moment at which it reads the wrong one.
+            if (nm_v2_resource_unpair_ubwc_companion(st->_dev, linear->_res.token_id, linear->_res.token_generation,
+                                                     linear->_res.token_kind, linear->_res.token_flags) != NM_V2_OK) {
+                return false;
+            }
+            nm_v2_untag_ubwc_companion_id(baseTex->_iosurface, baseTex->_iosurfaceRoot->_iosurfaceId);
+            nm_v2_ws_swap_backing(st, baseTex, NM_LAYOUT_LINEAR);
+            baseTex->_wsUbwcLive = NO;
+            baseTex->_wsUbwcCandidate = YES;
+            baseTex->_wsUbwcProbeAttempts = 0u;
+            baseTex->_wsUbwcLastCbKey = 0ULL;
+            moved = true;
+        }
+        if (nm_v2_ws_view_follow(st, tex, baseTex)) {
+            tex->_wsUbwcLive = NO;
+            tex->_wsUbwcCandidate = YES;
+        }
+    }
+    return moved;
+}
+
 static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, const char *srcTag,
                                              bool presenting, bool *outCreatedNewCompanion) {
     if (outCreatedNewCompanion) *outCreatedNewCompanion = false;
@@ -29342,9 +29468,8 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
         return;
     }
     if (nm_v2_dpu_ubwc_scanout_mode(st->_dev) < 2) return;
-    static NMV2Lock sWsUbwcPromoteLock;
     static std::atomic<uint32_t> sWsUbwcLogCount{0u};
-    NMV2_LOCK_RAW(sWsUbwcPromoteLock) {
+    NMV2_LOCK_RAW(gWsBackingLock) {
         if (!tex->_wsUbwcCandidate) return;
         const uint16_t baseFmt = baseTex->_nmPixelFormat
             ? baseTex->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)baseTex->_desc.pixelFormat);
@@ -29388,6 +29513,28 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
                 if (att >= 8u) {
                     baseTex->_wsUbwcCandidate = NO;
                     tex->_wsUbwcCandidate = NO;
+                }
+                return;
+            }
+            if (baseTex->_otherRoot && baseTex->_otherRoot->_isUbwc4) {
+                NMV2IoSurfaceRoot *comp = baseTex->_otherRoot, *own = baseTex->_iosurfaceRoot;
+                if (nm_v2_resource_pair_ubwc_companion(
+                        st->_dev, own->_res.token_id, own->_res.token_generation, own->_res.token_kind,
+                        own->_res.token_flags, comp->_res.token_id, comp->_res.token_generation, comp->_res.token_kind,
+                        comp->_res.token_flags, (uint32_t)ubwcLayout.pixel_offset, ubwcLayout.pixel_pitch,
+                        ubwcLayout.flag_pitch, (uint32_t)ubwcLayout.total_bo_bytes) != NM_V2_OK) {
+                    return;
+                }
+                IOSurfaceSetValue(baseTex->_iosurface, CFSTR("Opd2404UbwcSurfId"),
+                                  (__bridge CFNumberRef)@((int64_t)comp->_iosurfaceId));
+                nm_v2_ws_swap_backing(st, baseTex, NM_LAYOUT_UBWC_4);
+                baseTex->_wsUbwcCandidate = NO;
+                baseTex->_wsUbwcLive = YES;
+                // What it holds is older than the linear picture.
+                if (outCreatedNewCompanion) *outCreatedNewCompanion = true;
+                if (nm_v2_ws_view_follow(st, tex, baseTex)) {
+                    tex->_wsUbwcCandidate = NO;
+                    tex->_wsUbwcLive = YES;
                 }
                 return;
             }
@@ -29533,19 +29680,14 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
             NMV2PhysRange compPhysRange = nm_v2_make_phys_range(
                 compId, 0ULL, compAddr, 0ULL, ubwcLayout.total_bo_bytes, NO);
             nm_v2_inherit_iosurface_root_vmobj(compPhysRange, compRoot);
-            baseTex->_retiredWsLinearRoot = baseTex->_iosurfaceRoot;
-            baseTex->_retiredWsLinearRes = baseTex->_res;
-            baseTex->_iosurfaceRoot = compRoot;
-            baseTex->_res = newBaseInfo;
-            baseTex->_layout = NM_LAYOUT_UBWC_4;
-            baseTex->_hwSampleCount = 1u;
-            baseTex->_physRange = compPhysRange;
-            baseTex->_bytesPerRow = ubwcPitch;
-            baseTex->_bytesPerImage = (NSUInteger)ubwcLayout.total_bo_bytes;
-            baseTex->_cachedA740DescState.store(0u, std::memory_order_release);
-            const uint32_t oldBaseSlot = __atomic_exchange_n(&baseTex->_tier2TexSlot, 0u, __ATOMIC_ACQ_REL);
-            if (oldBaseSlot != 0u) [st _freeTier2TexSlot:oldBaseSlot];
+            baseTex->_otherRoot = compRoot;
+            baseTex->_otherRes = newBaseInfo;
+            baseTex->_otherPhysRange = compPhysRange;
+            baseTex->_otherBytesPerRow = ubwcPitch;
+            baseTex->_otherBytesPerImage = (NSUInteger)ubwcLayout.total_bo_bytes;
+            nm_v2_ws_swap_backing(st, baseTex, NM_LAYOUT_UBWC_4);
             baseTex->_wsUbwcCandidate = NO;
+            baseTex->_wsUbwcLive = YES;
             if (createdNewComp && outCreatedNewCompanion) {
                 *outCreatedNewCompanion = true;
             }
@@ -29559,48 +29701,26 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
                                 (unsigned)compId);
             }
         }
-        if (tex != baseTex && tex->_layout != NM_LAYOUT_UBWC_4 && baseTex->_layout == NM_LAYOUT_UBWC_4 &&
-            baseTex->_iosurfaceRoot) {
-            const uint16_t viewFmt = tex->_nmPixelFormat
-                ? tex->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)tex->_desc.pixelFormat);
-            NmV2ResourceInfo newChildInfo{};
-            if (nm_v2_resource_create_view_with_layout(
-                    st->_dev, baseTex->_iosurfaceRoot->_res.token_id, baseTex->_iosurfaceRoot->_res.token_generation,
-                    baseTex->_iosurfaceRoot->_res.token_kind, baseTex->_iosurfaceRoot->_res.token_flags,
-                    NM_RES_EXTERNAL_IOSURFACE, NM_LAYOUT_UBWC_4,
-                    0ULL, baseTex->_iosurfaceRoot->_res.size_bytes, viewFmt, w, h, ubwcPitch, &newChildInfo) == NM_V2_OK) {
-                tex->_retiredWsLinearRes = tex->_res;
-                tex->_res = newChildInfo;
-                tex->_layout = NM_LAYOUT_UBWC_4;
-                tex->_hwSampleCount = 1u;
-                tex->_physRange = baseTex->_physRange;
-                tex->_bytesPerRow = ubwcPitch;
-                tex->_bytesPerImage = baseTex->_bytesPerImage;
-                tex->_cachedA740DescState.store(0u, std::memory_order_release);
-                const uint32_t oldChildSlot = __atomic_exchange_n(&tex->_tier2TexSlot, 0u, __ATOMIC_ACQ_REL);
-                if (oldChildSlot != 0u) [st _freeTier2TexSlot:oldChildSlot];
-            }
-        }
+        if (baseTex->_layout == NM_LAYOUT_UBWC_4 && nm_v2_ws_view_follow(st, tex, baseTex)) tex->_wsUbwcLive = YES;
         tex->_wsUbwcCandidate = NO;
     }
 }
 
-// Preserve prior linear frame contents when promoting a swapchain texture to a brand-new
-// blank UBWC4 companion right before a partial-damage pass (MTLLoadActionLoad, partial blit,
-// or compute write). Without this copy, un-redrawn regions (e.g. Lock Screen clock) are wiped.
-static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
-                                               NMV2Texture *baseTex,
-                                               const NmV2ResourceInfo &prevLinear,
-                                               const NMV2PhysRange &prevLinearRange) {
+// Preserve the picture when a swapchain texture has just moved to its other backing, right before a pass that does not
+// replace all of it (MTLLoadActionLoad, partial blit, or compute write). Without this copy, un-redrawn regions (e.g. Lock
+// Screen clock) are wiped.
+static void nm_v2_copy_moved_backing(NMV2CommandBuffer *cb,
+                                     NMV2Texture *baseTex,
+                                     const NmV2ResourceInfo &previous,
+                                     const NMV2PhysRange &previousRange) {
     if (!cb || !cb->_batch || cb->_inRenderPass || !baseTex ||
-        baseTex->_layout != NM_LAYOUT_UBWC_4 ||
-        prevLinear.token_id == 0ULL || baseTex->_res.token_id == 0ULL) {
+        previous.token_id == 0ULL || baseTex->_res.token_id == 0ULL) {
         return;
     }
     nm_v2_cb_retain_fast(cb, baseTex);
     std::vector<NMV2CmdPhysAccess> copyAcc;
-    if (prevLinearRange.byteExtent > 0ULL) {
-        copyAcc.push_back(NMV2CmdPhysAccess{nil, prevLinearRange, prevLinear, NO});
+    if (previousRange.byteExtent > 0ULL) {
+        copyAcc.push_back(NMV2CmdPhysAccess{nil, previousRange, previous, NO});
     }
     nm_v2_append_texture_accesses(copyAcc, baseTex, YES);
     if (!copyAcc.empty() &&
@@ -29612,8 +29732,8 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     if (rc == NM_V2_OK) {
         rc = nm_v2_batch_blit_copy_texture(
             cb->_batch,
-            prevLinear.token_id, prevLinear.token_generation,
-            prevLinear.token_kind, prevLinear.token_flags,
+            previous.token_id, previous.token_generation,
+            previous.token_kind, previous.token_flags,
             dst.token_id, dst.token_generation,
             dst.token_kind, dst.token_flags,
             (uint32_t)baseTex->_desc.width, (uint32_t)baseTex->_desc.height);
@@ -29624,10 +29744,29 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     if (rc != NM_V2_OK) {
         NMV2_LOCK(cb) {
             if (!cb->_error) {
-                cb->_error = nm_make_error(rc, @"UBWC promotion linear-to-compressed preserve copy failed");
+                cb->_error = nm_make_error(rc, @"display backing change: copy of the picture failed");
             }
         }
     }
+}
+
+// Every path that writes to a texture calls this first. A display swapchain texture then uses the backing that the display
+// reads: compressed while it reads the surfaces itself, linear otherwise.
+static inline BOOL nm_v2_ws_backing_may_move(NMV2Texture *tex) { return tex->_wsUbwcCandidate || tex->_wsUbwcLive; }
+static void nm_v2_ws_backing_before_write(NMV2CommandBuffer *cb, NMV2Texture *tex, const char *via, BOOL replacesAll) {
+    NMV2Texture *baseTex = tex;
+    while (baseTex->_parentTexture) baseTex = baseTex->_parentTexture;
+    const NmV2ResourceInfo previous = baseTex->_res;
+    const NMV2PhysRange previousRange = baseTex->_physRange;
+    NMV2DeviceState *st = nm_v2_state(baseTex->_device);
+    bool moved = false;
+    if (tex->_wsUbwcLive) {
+        if (!st || nm_v2_dpu_ubwc_scanout_mode(st->_dev) >= (nm_v2_is_window_server_proc() ? 2 : 1)) return;
+        moved = nm_v2_ws_ubwc_demote(tex);
+    } else {
+        nm_v2_try_promote_ws_ubwc_texture(tex, (uint64_t)(uintptr_t)cb, via, false, &moved);
+    }
+    if (moved && !replacesAll) nm_v2_copy_moved_backing(cb, baseTex, previous, previousRange);
 }
 
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
@@ -29729,16 +29868,8 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         }
         NMV2Texture *tex = (NMV2Texture *)texObj;
         nm_v2_tex_ensure_pod(tex);
-        if (__builtin_expect(i == 0u && tex->_wsUbwcCandidate && att.level == 0u && att.slice == 0u, 0)) {
-            NMV2Texture *baseTex = tex;
-            while (baseTex->_parentTexture) baseTex = baseTex->_parentTexture;
-            const NmV2ResourceInfo prevLinear = baseTex->_res;
-            const NMV2PhysRange prevRange = baseTex->_physRange;
-            bool createdNewComp = false;
-            nm_v2_try_promote_ws_ubwc_texture(tex, (uint64_t)(uintptr_t)self, "ren", false, &createdNewComp);
-            if (createdNewComp && att.loadAction == MTLLoadActionLoad && baseTex->_layout == NM_LAYOUT_UBWC_4) {
-                nm_v2_copy_promoted_linear_to_ubwc(self, baseTex, prevLinear, prevRange);
-            }
+        if (__builtin_expect(i == 0u && nm_v2_ws_backing_may_move(tex) && att.level == 0u && att.slice == 0u, 0)) {
+            nm_v2_ws_backing_before_write(self, tex, "ren", att.loadAction != MTLLoadActionLoad);
         }
         const BOOL is3dAtt = (tex->_descPodValid && tex->_cachedTexType == MTLTextureType3D);
         if (is3dAtt && (att.level > 0 || att.depthPlane > 0)) {
@@ -31438,19 +31569,9 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     }
     NMV2Texture *s = (NMV2Texture *)sourceTexture;
     NMV2Texture *d = (NMV2Texture *)destinationTexture;
-    if (__builtin_expect(d->_wsUbwcCandidate && destinationLevel == 0u && destinationSlice == 0u, 0)) {
-        NMV2Texture *baseTex = d;
-        while (baseTex->_parentTexture) baseTex = baseTex->_parentTexture;
-        const NmV2ResourceInfo prevLinear = baseTex->_res;
-        const NMV2PhysRange prevRange = baseTex->_physRange;
-        bool createdNewComp = false;
-        nm_v2_try_promote_ws_ubwc_texture(d, (uint64_t)(uintptr_t)_cmdBuf, "blit", false, &createdNewComp);
-        const BOOL fullOverwrite = (destinationOrigin.x == 0 && destinationOrigin.y == 0 &&
-                                    sourceSize.width >= baseTex->_desc.width &&
-                                    sourceSize.height >= baseTex->_desc.height);
-        if (createdNewComp && !fullOverwrite && baseTex->_layout == NM_LAYOUT_UBWC_4) {
-            nm_v2_copy_promoted_linear_to_ubwc(_cmdBuf, baseTex, prevLinear, prevRange);
-        }
+    if (__builtin_expect(nm_v2_ws_backing_may_move(d) && destinationLevel == 0u && destinationSlice == 0u, 0)) {
+        nm_v2_ws_backing_before_write(_cmdBuf, d, "blit", destinationOrigin.x == 0 && destinationOrigin.y == 0 &&
+                                      sourceSize.width >= d->_desc.width && sourceSize.height >= d->_desc.height);
     }
     if (d->_isImmutableGpuRo) {
         NMV2_LOCK(_cmdBuf) {
@@ -34334,16 +34455,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
     if (!t) return;
-    if (__builtin_expect(t->_wsUbwcCandidate && !t->_gpuReadOnly, 0)) {
-        NMV2Texture *baseTex = t;
-        while (baseTex->_parentTexture) baseTex = baseTex->_parentTexture;
-        const NmV2ResourceInfo prevLinear = baseTex->_res;
-        const NMV2PhysRange prevRange = baseTex->_physRange;
-        bool createdNewComp = false;
-        nm_v2_try_promote_ws_ubwc_texture(t, (uint64_t)(uintptr_t)_cmdBuf, "cs", false, &createdNewComp);
-        if (createdNewComp && baseTex->_layout == NM_LAYOUT_UBWC_4) {
-            nm_v2_copy_promoted_linear_to_ubwc(_cmdBuf, baseTex, prevLinear, prevRange);
-        }
+    if (__builtin_expect(nm_v2_ws_backing_may_move(t) && !t->_gpuReadOnly, 0)) {
+        nm_v2_ws_backing_before_write(_cmdBuf, t, "cs", NO);
     }
     if (_boundTextures[index] == t) return;
     _boundTextures[index] = t;
@@ -42898,7 +43011,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                     CFRelease(compIdVal);
                 }
             }
-            if (pairedCompId != 0u && (wantRo || ubwcMode > 0)) {
+            // The compositor takes the companion in any mode: the picture is there. Its first write moves it back if need be.
+            if (pairedCompId != 0u && (wantRo || ubwcMode > 0 || isWs)) {
                 dbgPairedId = pairedCompId;
                 IOSurfaceRef compSurf = [st _copyCachedUbwcCompanionSurfaceForAnchorId:surfId companionId:pairedCompId];
                 if (!compSurf) {
@@ -42973,7 +43087,12 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             //   so cached swapchain NMV2Textures hot-promote cleanly on Frame 2 while capture
             //   targets remain 100% linear and CPU-readable.
             BOOL wsDpuConfirmed = nativeSize && (!isWs || (fitsInPlace && surfFourCC == 0x26424741u));
-            if (!nativeSize && !root && !wantUbwc4 && producerEligible && ubwcMode==2) {
+            // The compositor keeps its swapchain textures, and the mode may change while they live: every eligible one is a
+            // candidate, and the mode is looked at before each write.
+            const BOOL wsMayFollow = isWs && !wantRo && ubwcFourCCOk &&
+                (desc.usage == MTLTextureUsageUnknown ||
+                 (desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0);
+            if (!nativeSize && !root && !wantUbwc4 && (wsMayFollow || (producerEligible && ubwcMode==2))) {
                 // Non-OPD2404 display panels (e.g. 3048x2032) and scaled drawables defer
                 // until a positive DPUQ kernel slot lookup confirms the surface is live
                 // on DPU directSlots[]. Never repurpose the original allocation in place.
@@ -43256,6 +43375,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             tex->_gpuReadOnly = ((root->_gpuAccessMask & 2u) == 0u);
             if (wantUbwc4) {
                 tex->_layout = NM_LAYOUT_UBWC_4;
+                tex->_wsUbwcLive = nm_v2_is_window_server_proc() && !tex->_gpuReadOnly && root->_iosurfaceId != surfId;
             } else if (wsUbwcDeferCandidate) {
                 tex->_wsUbwcCandidate = YES;
                 tex->_nonNativeScanout = (!nativeSize && !nm_v2_is_window_server_proc());
