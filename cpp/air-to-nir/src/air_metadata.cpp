@@ -169,6 +169,8 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             if (i < node.operands.size()) {
                 arg.array_type_info_md_id = node.operands[i++];
             }
+        } else if (key == "air.barycentric_coord") {
+            arg.kind = AirArgKind::BarycentricCoord;
         } else if (key == "air.imageblock") {
             arg.kind = AirArgKind::Imageblock;
         } else if (key == "air.imageblock_data_size") {
@@ -194,7 +196,7 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::AmplificationCount;
         } else if (key == "air.position") {
             arg.kind = AirArgKind::Position;
-        } else if (key == "air.vertex_input") {
+        } else if (key == "air.vertex_input" || key == "air.stage_in") { // stage_in: the same in a kernel
             arg.kind = AirArgKind::VertexInput;
             uint32_t gvid = UINT32_MAX;
             if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {
@@ -206,6 +208,25 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
                 arg.has_location_index = true;
                 ++i;
             }
+        } else if (key == "air.patch_control_point_input") {
+            arg.kind = AirArgKind::PatchControlPoints;
+            for (; i < node.operands.size(); ++i) {
+                const AirMetadata *m = get_md(mod, node.operands[i]);
+                if (!m || m->kind != MdKind::Node || m->operands.empty()) break;
+                std::string k;
+                if (md_is_string(mod, m->operands[0], k) && k == "air.patch_control_point_function") {
+                    const AirMetadata *f = m->operands.size() > 1u ? get_md(mod, m->operands[1]) : nullptr;
+                    if (f && f->kind == MdKind::Value) arg.cp_fn_val_id = f->val_id;
+                } else {
+                    arg.cp_fields.push_back(parse_arg_node(mod, *m));
+                }
+            }
+        } else if (key == "air.patch_input") {
+            arg.kind = AirArgKind::PatchInput; // its air.location_index follows
+        } else if (key == "air.position_in_patch") {
+            arg.kind = AirArgKind::PositionInPatch;
+        } else if (key == "air.patch_id") {
+            arg.kind = AirArgKind::PatchId;
         } else if (key == "air.fragment_input") {
             arg.kind = AirArgKind::FragmentInput;
             std::string tag;
@@ -236,7 +257,7 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::ThreadPosInThreadgroup;
         } else if (key == "air.threadgroup_position_in_grid") {
             arg.kind = AirArgKind::ThreadgroupPosInGrid;
-        } else if (key == "air.threads_per_threadgroup") {
+        } else if (key == "air.threads_per_threadgroup" || key == "air.dispatch_threads_per_threadgroup") {
             arg.kind = AirArgKind::ThreadsPerThreadgroup;
         } else if (key == "air.threadgroups_per_grid") {
             arg.kind = AirArgKind::ThreadgroupsPerGrid;
@@ -362,7 +383,7 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
     }
     if (saw_air_sample) {
         if (arg.kind == AirArgKind::FragmentInput || arg.kind == AirArgKind::Position ||
-            arg.kind == AirArgKind::RenderTargetInput) {
+            arg.kind == AirArgKind::RenderTargetInput || arg.kind == AirArgKind::BarycentricCoord) {
             arg.sample_interp = true;
         } else {
             arg.access |= 1u;
@@ -508,6 +529,14 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                         ep.reqd_workgroup_size[0] = static_cast<uint32_t>(x);
                         ep.reqd_workgroup_size[1] = static_cast<uint32_t>(y);
                         ep.reqd_workgroup_size[2] = static_cast<uint32_t>(z);
+                    }
+                } else if (tag == "air.patch" && stage == AirStage::Vertex && extra->operands.size() >= 2) {
+                    std::string type, k;
+                    uint64_t n = 0;
+                    if (md_is_string(mod, extra->operands[1], type)) ep.patch_type = type == "quad" ? 2u : 1u;
+                    if (extra->operands.size() >= 4 && md_is_string(mod, extra->operands[2], k) && k == "air.patch_control_point" &&
+                        md_is_uint(mod, extra->operands[3], n)) {
+                        ep.patch_control_points = static_cast<uint32_t>(n);
                     }
                 } else if (tag == "air.max_total_threads_per_threadgroup" && extra->operands.size() >= 2) {
                     uint64_t max_t = 0;

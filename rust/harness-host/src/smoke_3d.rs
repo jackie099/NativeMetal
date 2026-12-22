@@ -1842,7 +1842,7 @@ mod tests {
             ("case2_gmem_256", b2, 100usize, Some("RM6_BIN_RENDER_START")),
             ("case3_gmem_1024", b3, 400usize, Some("RM6_BIN_RENDER_START")),
             ("case4_multidraw_3k", b4, 2800usize, Some("RM6_DIRECT_RENDER")),
-            ("probe1_clear_store", bp1, 100usize, Some("BLIT_EVENT_CLEAR")),
+            ("probe1_clear_store", bp1, 100usize, Some("RB_A2D_CLEAR_COLOR_DW0")),
             ("probe2_draw_store", bp2, 100usize, Some("BLIT_EVENT_STORE")),
             ("probe3_clear_draw", bp3, 100usize, Some("RM6_BIN_RENDER_START")),
             ("probe_s1_box_tri", bs1, 100usize, Some("RM6_DIRECT_RENDER")),

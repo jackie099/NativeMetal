@@ -308,8 +308,7 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
     // QuartzCore takes the bufferless client-storage path when this says YES; it is not implemented.
     NMV2_CAP_CHECK(!getBool("supportsBufferlessClientStorageTexture"));
     const char *const unsupported[] = {
-        "supportsTessellation", "supportsIndirectTessellation", "supportsGFXIndirectCommandBuffers",
-        "supportsCMPIndirectCommandBuffers", "supportsRaytracing", "supportsMeshShaders", "supportsSparseTextures",
+        "supportsGFXIndirectCommandBuffers", "supportsCMPIndirectCommandBuffers", "supportsRaytracing", "supportsMeshShaders", "supportsSparseTextures",
         "supportsSparseHeaps", "supportsPlacementSparse", "supportsRasterOrderGroups",
         "areProgrammableSamplePositionsSupported",
     };
@@ -320,6 +319,9 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
         }
     }
 
+    NMV2_CAP_CHECK(getBool("supportsTessellation"));
+    NMV2_CAP_CHECK(getBool("supportsIndirectTessellation"));
+    NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("maxTessellationFactor")) == 64);
     NMV2_CAP_CHECK([dev queryTimestampFrequency] == 1000000000ULL);
     NMV2_CAP_CHECK(getBool("supportsArgumentBuffers"));
     NMV2_CAP_CHECK(getBool("areBarycentricCoordsSupported"));

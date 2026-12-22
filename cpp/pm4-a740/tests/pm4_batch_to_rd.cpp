@@ -12,7 +12,7 @@
 
 int main(int argc, char **argv) {
     if (argc < 4) {
-        std::fprintf(stderr, "usage: %s <batch.bin> <as_gen> <out.rd>\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <batch.bin> <as_gen> <out.rd> [chip_id [max_dwords [flags]]]\n", argv[0]);
         return 2;
     }
     std::ifstream ifs(argv[1], std::ios::binary);
@@ -25,7 +25,10 @@ int main(int argc, char **argv) {
     const uint64_t as_gen = std::strtoull(argv[2], nullptr, 10);
 
     NmPm4SegmentedResult res{};
-    NmPm4EmitConfig cfg{4096, 256, 1024, 128, 0, 0};
+    NmPm4EmitConfig cfg{1000000, 256, 1024, 128, 0, 0};
+    if (argc >= 5) cfg.chip_id = uint32_t(std::strtoul(argv[4], nullptr, 0));
+    if (argc >= 6) cfg.max_dwords_per_ib = uint32_t(std::strtoul(argv[5], nullptr, 0));
+    if (argc >= 7) cfg.flags = uint32_t(std::strtoul(argv[6], nullptr, 0));
     NmEmitStatus st = nm_pm4_a740_emit_batch(bytes.data(), bytes.size(), as_gen, &cfg, &res);
     if (st != NM_EMIT_OK) {
         std::fprintf(stderr, "nm_pm4_a740_emit_batch failed: %d\n", static_cast<int>(st));

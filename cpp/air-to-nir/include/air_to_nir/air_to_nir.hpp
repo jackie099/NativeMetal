@@ -52,6 +52,9 @@ struct LoweringOptions {
     bool binning_pass = false;
     bool capture_nir = false;
     bool capture_disasm = false;
+    uint32_t argbuf_addr_mask = 0u; // argument buffers that the shader writes: use their address (set by lower_air_to_nir itself)
+    const NmAirStageIn *stage_in = nullptr; // compute: layout of [[stage_in]]
+    bool plain = false; // no optional loop passes, no search for better variants (second try after a caught fault)
     uint32_t raster_sample_count = 1u;
     uint32_t local_size_override[3] = {0, 0, 0};
     uint32_t global_addr_buffer_mask = 0u;
@@ -125,6 +128,7 @@ struct LoweredReflectionMeta {
     bool uses_shared_mem = false;
     bool has_imageblock_write = false;
     bool uses_simdgroup_matrix = false;
+    bool group_blind = false; // compute: no barrier, threadgroup memory, SIMD/quad function or per-group position
 };
 
 struct LoweringResult {

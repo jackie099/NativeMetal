@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#include "compile_net.hpp"
 #include "air_to_nir_internal.hpp"
 #include "air_to_nir/mtlb_parser.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -26,9 +28,15 @@ __attribute__((weak)) bool ir3_nir_cap_icache_loop_unroll(nir_shader *nir) {
     (void)nir;
     return false;
 }
+#ifdef NM_AIR_FAULT
+void nm_air_net_fault(nir_shader *nir, bool plain);
+#endif
 }
 #endif
 
+#ifdef NM_AIR_SIM
+void nm_air_sim(nir_shader *);
+#endif
 namespace nm::air {
 
 #ifdef NM_AIR_HAS_MESA
@@ -3595,9 +3603,12 @@ bool opt_loop_strength_reduction(nir_shader *nir) {
                     } else {
                         if (new_phi_count >= 2u) continue;
                         b.cursor = nir_after_block_before_jump(pre_blk);
-                        nir_def *base = c.off_def ? nir_iadd(&b, c.init_def, c.off_def) : c.init_def;
-                        nir_def *acc_init = nir_imul(&b, base, c.stride_def);
-                        nir_def *acc_step = nir_imul(&b, c.step_def, c.stride_def);
+                        // The multiply and add read component x (swizzle 0) of these values, which may be vectors
+                        // (load_workgroup_size.x): take that component, or the scalar phi gets vector sources.
+                        nir_def *stride = nir_channel(&b, c.stride_def, 0);
+                        nir_def *base = c.off_def ? nir_iadd(&b, c.init_def, nir_channel(&b, c.off_def, 0)) : c.init_def;
+                        nir_def *acc_init = nir_imul(&b, base, stride);
+                        nir_def *acc_step = nir_imul(&b, nir_channel(&b, c.step_def, 0), stride);
 
                         nir_phi_instr *acc_phi = nir_phi_instr_create(nir);
                         nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
@@ -3663,6 +3674,7 @@ bool check_unroll_loop_safety(nir_loop *loop, nir_if *&out_exit_if,
                     nir_cf_node *n = exec_node_data(nir_cf_node, exec_list_get_head(bl), node);
                     if (n->type != nir_cf_node_block) return false;
                     nir_block *b = nir_cf_node_as_block(n);
+                    if (exec_list_is_empty(&b->instr_list)) return false;
                     nir_instr *first = nir_block_first_instr(b);
                     nir_instr *last = nir_block_last_instr(b);
                     return first && first == last && first->type == nir_instr_type_jump &&
@@ -4078,6 +4090,7 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
             // Build dynamic trip count in pre_blk with 64-bit overflow guard when step_val > 1
             // and reject ieq/ine on bottom-tested post-increment loops (wraparound hazard).
             b.cursor = nir_after_block_before_jump(pre_blk);
+            rhs = nir_channel(&b, rhs, 0); // the compare read component x of what may be a vector
             auto ceil_div_pow2_step = [&](nir_def *span32) -> nir_def * {
                 if (step_shift == 0u) return span32;
                 nir_def *num64 = nir_iadd_imm(&b, nir_u2u64(&b, span32), static_cast<int64_t>(step_val - 1u));
@@ -4157,7 +4170,8 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
             }
 
             nir_lower_phis_to_regs_block(header_blk, true);
-            nir_instr *last_j = nir_block_last_instr(nir_loop_last_block(loop));
+            nir_block *tail = nir_loop_last_block(loop);
+            nir_instr *last_j = exec_list_is_empty(&tail->instr_list) ? nullptr : nir_block_last_instr(tail);
             if (last_j && last_j->type == nir_instr_type_jump) {
                 nir_instr_remove(last_j);
             }
@@ -11159,6 +11173,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                                         const AirEntryPointMeta &entry,
                                         const LoweringOptions &opts,
                                         void *mesa_ir3_safe_compiler) {
+    const auto tune_start = std::chrono::steady_clock::now();
     LoweringResult res;
 #ifndef NM_AIR_HAS_MESA
     (void)mesa_ir3_compiler;
@@ -11190,9 +11205,17 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     nir_shader *nir = built.nir;
     res.meta = std::move(built.meta);
 
-#ifndef NDEBUG
-    nir_validate_shader(nir, "air-to-nir raw");
+#ifdef NM_AIR_FAULT  // test of the net: break the shader on purpose
+    nm_air_net_fault(nir, opts.plain);
 #endif
+#if NM_AIR_NET
+    nir_validate_shader_always(nir, "air-to-nir raw");
+#endif
+    // The GPU has no atomic float add, min or max: loop with compare-and-exchange. Nothing happens to shaders without them.
+    nir_lower_atomics(nir, [](const nir_instr *instr, const void *) {
+        const nir_atomic_op op = nir_intrinsic_atomic_op(nir_instr_as_intrinsic(const_cast<nir_instr *>(instr)));
+        return op != nir_atomic_op_fadd && op != nir_atomic_op_fmin && op != nir_atomic_op_fmax;
+    });
     std::string budget_err;
     bool used_shfl_deriv = false;
     if (!run_frontend_nir_passes(nir, budget_err, res.meta.has_imageblock_write,
@@ -11208,9 +11231,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     apply_and_reflect_ubo_div_specs(nir, opts, ubo_div_refl);
 
     nir_shader *pre_lsr_unroll_nir =
-        (!legacy_v34_mode() && shader_has_loop(nir)) ? nir_shader_clone(nullptr, nir) : nullptr;
+        (!legacy_v34_mode() && !opts.plain && shader_has_loop(nir)) ? nir_shader_clone(nullptr, nir) : nullptr;
     bool lsr_or_unroll_changed = false;
-    if (!legacy_v34_mode()) {
+    if (!legacy_v34_mode() && !opts.plain) {
         if (opt_loop_strength_reduction(nir)) {
             lsr_or_unroll_changed = true;
             opt_loop_strength_reduction(nir);
@@ -11268,8 +11291,8 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         }
     };
     run_post_unroll_frontend_tail(nir);
-#ifndef NDEBUG
-    nir_validate_shader(nir, "air-to-nir post-frontend");
+#if NM_AIR_NET
+    nir_validate_shader_always(nir, "air-to-nir post-frontend");
 #endif
 
     struct ir3_shader_nir_options ir3_nir_opts{};
@@ -11302,7 +11325,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     }();
     nir_shader *pre_licm_nir = nullptr;
     bool licm_changed = false;
-    if (!legacy_v34_mode() && !s_disable_licm && shader_has_loop(nir)) {
+    if (!legacy_v34_mode() && !opts.plain && !s_disable_licm && shader_has_loop(nir)) {
         pre_licm_nir = nir_shader_clone(nullptr, nir);
         const NmLicmMode lmode = s_licm_spec ? NmLicmMode::FullSpec : NmLicmMode::DomOnly;
         licm_changed = run_nm_licm(nir, lmode);
@@ -11318,7 +11341,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     // v338: Promote loop-carried f16 PHIs whose only uses are f2f32 (e.g. WLE #67) with a
     // zero-spill / zero-occupancy-drop fallback clone.
     nir_shader *pre_f2f32_phi_nir = nullptr;
-    if (!legacy_v34_mode() && shader_has_loop(nir)) {
+    if (!legacy_v34_mode() && !opts.plain && shader_has_loop(nir)) {
         bool has_f16_phi = false;
         nir_foreach_function_impl (impl, nir) {
             nir_foreach_block (blk, impl) {
@@ -11349,7 +11372,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             ? nir_shader_clone(nullptr, nir)
             : nullptr;
     mark_speculatable_global_const_loads(nir);
-    hoist_uniform_if_const_loads(nir, /*aggressive=*/true);
+    hoist_uniform_if_const_loads(nir, /*aggressive=*/!opts.plain);
     mark_speculatable_global_const_loads(nir);
     // Keep a pre-lower_global_to_ir3_base_offset clone for Compute/Fragment shaders so if
     // sharing 64-bit base pointers across long live ranges pushes a borderline 48-GPR shader
@@ -11361,8 +11384,14 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             : nullptr;
     lower_global_to_ir3_base_offset(nir);
     lower_ssbo_aligned_offset_shift(nir);
-    if (!legacy_v34_mode()) loop_iv_strength_reduce(nir);
+    if (!legacy_v34_mode() && !opts.plain) loop_iv_strength_reduce(nir);
     mark_nonuniform_bindless_accesses(nir);
+#if NM_AIR_NET
+    nir_validate_shader_always(nir, "before ir3");
+#endif
+#ifdef NM_AIR_SIM   // tests/sim.cpp: runs the shader's NIR on the CPU
+    nm_air_sim(nir);
+#endif
 
     // Hard compile-time safety invariant (v9): ensure no 8-bit or align-1 SSBO intrinsic reaches
     // ir3_shader_from_nir / ir3_mem_access_size_align (which would emit ldib/stib.b.typed.1d.u16
@@ -11672,6 +11701,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
 
     const bool want_binning = (entry.stage == AirStage::Vertex && opts.binning_pass);
     struct ir3_shader_key key{};
+    if (entry.stage == AirStage::Vertex && entry.patch_type != 0u) key.tessellation = entry.patch_type == 2u ? IR3_TESS_QUADS : IR3_TESS_TRIANGLES;
+    // The two driver shaders in front of it share the geometry constants: 12 + 16 + 100 = 128 vec4s.
+    if (key.tessellation) key.safe_constlen = true;
     struct ir3_shader_variant *v =
         ir3_shader_get_variant(shader, &key, want_binning, opts.capture_disasm, nullptr, nullptr);
     if (!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) {
@@ -11689,6 +11721,30 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         return res;
     }
 
+    // Everything from here to the relative-GPR check only looks for a better variant of a shader that already works,
+    // up to about 25 more full compiles. A big Core Animation shader took over 14 s that way on a phone; Safari kills a
+    // graphics process that is silent for so long. Stop when the budget is used up; a spilling shader gets four times as much.
+    // NM_AIR_TUNE_BUDGET_MS: 0 = no limit (packs built on a computer).
+    static const double s_tune_budget_ms = []() {
+        const char *e = std::getenv("NM_AIR_TUNE_BUDGET_MS");
+        return e && e[0] != '\0' ? std::atof(e) : 120.0;
+    }();
+    unsigned tune_tries = 0, tune_skipped = 0;
+    auto tune_over = [&]() -> bool {
+        if (opts.plain) return true;
+        if (s_tune_budget_ms <= 0.0) return false;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tune_start).count();
+        return ms > (v->pvtmem_size > 0u ? 4.0 : 1.0) * s_tune_budget_ms;
+    };
+    auto tune_variant = [&](struct ir3_shader *candidate, bool binning) -> struct ir3_shader_variant * {
+        if (tune_over()) {
+            ++tune_skipped;
+            return nullptr;  // every caller treats this as a failed attempt and keeps v
+        }
+        ++tune_tries;
+        return ir3_shader_get_variant(candidate, &key, binning, opts.capture_disasm, nullptr, nullptr);
+    };
+
     struct ir3_shader_options final_sh_opts = sh_opts;
     if (spill_retry_nir) {
         if (v->info.double_threadsize && v->pvtmem_size > 0u) {
@@ -11699,7 +11755,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             spill_retry_nir = nullptr;
             if (s2) {
                 struct ir3_shader_variant *v2 =
-                    ir3_shader_get_variant(s2, &key, false, opts.capture_disasm, nullptr, nullptr);
+                    tune_variant(s2, false);
                 if (v2 && v2->bin && v2->info.size > 0 && v2->info.sizedwords > 0 &&
                     v2->pvtmem_size < v->pvtmem_size) {
                     if (s_log_fs_spill && entry.stage == AirStage::Fragment) {
@@ -11743,7 +11799,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             struct ir3_shader_variant *v_alt = nullptr;
             struct ir3_shader_options alt_opts = sh_opts;
             if (s_alt) {
-                v_alt = ir3_shader_get_variant(s_alt, &key, false, opts.capture_disasm, nullptr, nullptr);
+                v_alt = tune_variant(s_alt, false);
                 if (alt_single_clone && v_alt && v_alt->info.double_threadsize && v_alt->pvtmem_size > 0u) {
                     struct ir3_shader_options single_opts = sh_opts;
                     single_opts.api_wavesize = IR3_SINGLE_ONLY;
@@ -11752,7 +11808,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                     alt_single_clone = nullptr;
                     if (s_alt2) {
                         struct ir3_shader_variant *v_alt2 =
-                            ir3_shader_get_variant(s_alt2, &key, false, opts.capture_disasm, nullptr, nullptr);
+                            tune_variant(s_alt2, false);
                         if (v_alt2 && v_alt2->bin && v_alt2->info.size > 0 && v_alt2->info.sizedwords > 0 &&
                             v_alt2->pvtmem_size < v_alt->pvtmem_size) {
                             ir3_shader_destroy(s_alt);
@@ -11804,6 +11860,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             // jumping to regs=48 / 4 waves), adopting a mid variant ONLY when it improves spill
             // or wave occupancy. Always still check conservative fallback below if max_reg > 24.
             auto try_mid_budget = [&](uint32_t scalar_cap) {
+                if (tune_over()) return;
                 nir_shader *mid_nir = nir_shader_clone(nullptr, pre_hoist_nir);
                 mark_speculatable_global_const_loads(mid_nir);
                 hoist_uniform_if_const_loads(mid_nir, /*aggressive=*/true, scalar_cap);
@@ -11816,7 +11873,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                 nir_shader *mid_w128 = eligible_occ_clone ? nir_shader_clone(nullptr, mid_nir) : nullptr;
                 struct ir3_shader *s_mid = ir3_shader_from_nir(compiler, mid_nir, &sh_opts);
                 struct ir3_shader_variant *v_mid = s_mid
-                    ? ir3_shader_get_variant(s_mid, &key, false, opts.capture_disasm, nullptr, nullptr)
+                    ? tune_variant(s_mid, false)
                     : nullptr;
                 const bool mid_better =
                     s_mid && v_mid && v_mid->bin && v_mid->info.size > 0 && v_mid->info.sizedwords > 0 &&
@@ -11886,7 +11943,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             struct ir3_shader_variant *v_cons = nullptr;
             struct ir3_shader_options cons_opts = sh_opts;
             if (s_cons) {
-                v_cons = ir3_shader_get_variant(s_cons, &key, false, opts.capture_disasm, nullptr, nullptr);
+                v_cons = tune_variant(s_cons, false);
                 if (cons_single_clone && v_cons && v_cons->info.double_threadsize && v_cons->pvtmem_size > 0u) {
                     struct ir3_shader_options single_opts = sh_opts;
                     single_opts.api_wavesize = IR3_SINGLE_ONLY;
@@ -11895,7 +11952,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                     cons_single_clone = nullptr;
                     if (s_cons2) {
                         struct ir3_shader_variant *v_cons2 =
-                            ir3_shader_get_variant(s_cons2, &key, false, opts.capture_disasm, nullptr, nullptr);
+                            tune_variant(s_cons2, false);
                         if (v_cons2 && v_cons2->bin && v_cons2->info.size > 0 && v_cons2->info.sizedwords > 0 &&
                             v_cons2->pvtmem_size < v_cons->pvtmem_size) {
                             ir3_shader_destroy(s_cons);
@@ -11957,6 +12014,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         };
         if (needs_licm_fb()) {
             auto try_licm_fallback = [&](NmLicmMode mode, const char *label) {
+                if (tune_over()) return;
                 nir_shader *fb_nir = nir_shader_clone(nullptr, pre_licm_nir);
                 if (mode != NmLicmMode::None) {
                     run_nm_licm(fb_nir, mode);
@@ -11972,7 +12030,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                 nir_shader *fb_w128 = eligible_occ_clone ? nir_shader_clone(nullptr, fb_nir) : nullptr;
                 struct ir3_shader *s_fb = ir3_shader_from_nir(compiler, fb_nir, &sh_opts);
                 struct ir3_shader_variant *v_fb = s_fb
-                    ? ir3_shader_get_variant(s_fb, &key, want_binning, opts.capture_disasm, nullptr, nullptr)
+                    ? tune_variant(s_fb, want_binning)
                     : nullptr;
                 const bool fb_better =
                     s_fb && v_fb && v_fb->bin && v_fb->info.size > 0 && v_fb->info.sizedwords > 0 &&
@@ -12055,7 +12113,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             nir_shader *fb_w128 = eligible_occ_clone ? nir_shader_clone(nullptr, fb_nir) : nullptr;
             struct ir3_shader *s_fb = ir3_shader_from_nir(compiler, fb_nir, &sh_opts);
             struct ir3_shader_variant *v_fb = s_fb
-                ? ir3_shader_get_variant(s_fb, &key, want_binning, opts.capture_disasm, nullptr, nullptr)
+                ? tune_variant(s_fb, want_binning)
                 : nullptr;
             const bool fb_better =
                 s_fb && v_fb && v_fb->bin && v_fb->info.size > 0 && v_fb->info.sizedwords > 0 &&
@@ -12144,7 +12202,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                 struct ir3_shader *s_fb = ir3_shader_from_nir(compiler, fb_nir, &sh_opts);
                 fb_nir = nullptr;
                 struct ir3_shader_variant *v_fb = s_fb
-                    ? ir3_shader_get_variant(s_fb, &key, want_binning, opts.capture_disasm, nullptr, nullptr)
+                    ? tune_variant(s_fb, want_binning)
                     : nullptr;
                 const bool fb_better =
                     s_fb && v_fb && v_fb->bin && v_fb->info.size > 0 && v_fb->info.sizedwords > 0 &&
@@ -12222,7 +12280,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                 w128_retry_nir = nullptr;
                 if (s_dbl) {
                     struct ir3_shader_variant *v_dbl =
-                        ir3_shader_get_variant(s_dbl, &key, false, opts.capture_disasm, nullptr, nullptr);
+                        tune_variant(s_dbl, false);
                     const bool waves_ok =
                         v_dbl && v_dbl->info.max_waves >= 4 &&
                         ((eff_min_waves > 0 && static_cast<int>(v_dbl->info.max_waves) >= eff_min_waves) ||
@@ -12258,7 +12316,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                     ~TightSyGuard() { ir3_sched_set_tight_sy_cap(0); }
                 };
                 const int caps[3] = {12, 6, 4};
-                for (int ci = 0; ci < 3 && (!v->info.double_threadsize || v->info.max_waves < 6); ++ci) {
+                for (int ci = 0; ci < 3 && !tune_over() && (!v->info.double_threadsize || v->info.max_waves < 6); ++ci) {
                     nir_shader *attempt_nir = nir_shader_clone(nullptr, tight_base_nir);
                     struct ir3_shader *s_t = nullptr;
                     struct ir3_shader_variant *v_t = nullptr;
@@ -12266,7 +12324,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                         TightSyGuard guard(caps[ci]);
                         s_t = ir3_shader_from_nir(compiler, attempt_nir, &dbl_opts);
                         if (s_t) {
-                            v_t = ir3_shader_get_variant(s_t, &key, false, opts.capture_disasm, nullptr, nullptr);
+                            v_t = tune_variant(s_t, false);
                         }
                     }
                     const bool better_w128 =
@@ -12332,6 +12390,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                 dbl_opts.real_wavesize = IR3_DOUBLE_ONLY;
 
                 auto try_w128_licm_mode = [&](NmLicmMode mode, const char *label) {
+                    if (tune_over()) return;
                     if (v->info.double_threadsize && v->info.max_waves >= 6) return;
                     nir_shader *base_nir = nir_shader_clone(nullptr, pre_licm_nir);
                     if (mode != NmLicmMode::None) {
@@ -12347,7 +12406,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
 
                     const int caps[3] = {0, 6, 4};
                     const int num_caps = s_no_tight_sy_w128 ? 1 : 3;
-                    for (int ci = 0; ci < num_caps && (!v->info.double_threadsize || v->info.max_waves < 6); ++ci) {
+                    for (int ci = 0; ci < num_caps && !tune_over() && (!v->info.double_threadsize || v->info.max_waves < 6); ++ci) {
                         nir_shader *fb_safe = (safe_delay_nir != nullptr) ? nir_shader_clone(nullptr, base_nir) : nullptr;
                         nir_shader *attempt_nir = (ci + 1 < num_caps) ? nir_shader_clone(nullptr, base_nir) : base_nir;
                         if (ci + 1 == num_caps) base_nir = nullptr;
@@ -12357,7 +12416,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                             TightSyGuard guard(caps[ci]);
                             s_fb = ir3_shader_from_nir(compiler, attempt_nir, &dbl_opts);
                             if (s_fb) {
-                                v_fb = ir3_shader_get_variant(s_fb, &key, false, opts.capture_disasm, nullptr, nullptr);
+                                v_fb = tune_variant(s_fb, false);
                             }
                         }
                         const bool better =
@@ -12462,7 +12521,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
 
             if (occ_tight_nir && !s_no_tight_sy_w128) {
                 const int caps[3] = {8, 6, 4};
-                for (int ci = 0; ci < 3 && static_cast<int>(v->info.max_waves) < target_waves; ++ci) {
+                for (int ci = 0; ci < 3 && !tune_over() && static_cast<int>(v->info.max_waves) < target_waves; ++ci) {
                     nir_shader *attempt_nir =
                         (ci < 2 || eligible_cs_single_low_occ)
                             ? nir_shader_clone(nullptr, occ_tight_nir)
@@ -12474,7 +12533,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                         TightSyGuard guard(caps[ci]);
                         s_t = ir3_shader_from_nir(compiler, attempt_nir, &occ_opts);
                         if (s_t) {
-                            v_t = ir3_shader_get_variant(s_t, &key, false, opts.capture_disasm, nullptr, nullptr);
+                            v_t = tune_variant(s_t, false);
                         }
                     }
                     if (accept_occ_cand(v_t)) {
@@ -12504,6 +12563,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                     return e && e[0] != '\0' && e[0] != '0';
                 }();
                 auto try_occ_licm = [&](NmLicmMode mode, const char *label) {
+                    if (tune_over()) return;
                     if (static_cast<int>(v->info.max_waves) >= target_waves) return;
                     nir_shader *base_nir = nir_shader_clone(nullptr, pre_licm_nir);
                     if (mode != NmLicmMode::None) {
@@ -12519,7 +12579,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
 
                     const int caps[3] = {0, 6, 4};
                     const int num_caps = s_no_tight_sy_w128 ? 1 : 3;
-                    for (int ci = 0; ci < num_caps && static_cast<int>(v->info.max_waves) < target_waves; ++ci) {
+                    for (int ci = 0; ci < num_caps && !tune_over() && static_cast<int>(v->info.max_waves) < target_waves; ++ci) {
                         nir_shader *fb_safe = (safe_delay_nir != nullptr) ? nir_shader_clone(nullptr, base_nir) : nullptr;
                         nir_shader *attempt_nir = (ci + 1 < num_caps) ? nir_shader_clone(nullptr, base_nir) : base_nir;
                         if (ci + 1 == num_caps) base_nir = nullptr;
@@ -12529,7 +12589,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                             TightSyGuard guard(caps[ci]);
                             s_fb = ir3_shader_from_nir(compiler, attempt_nir, &occ_opts);
                             if (s_fb) {
-                                v_fb = ir3_shader_get_variant(s_fb, &key, false, opts.capture_disasm, nullptr, nullptr);
+                                v_fb = tune_variant(s_fb, false);
                             }
                         }
                         if (accept_occ_cand(v_fb)) {
@@ -12594,7 +12654,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         struct ir3_shader *s2 = ir3_shader_from_nir(compiler, low_occ_nir, &single_opts);
         if (s2) {
             struct ir3_shader_variant *v2 =
-                ir3_shader_get_variant(s2, &key, false, opts.capture_disasm, nullptr, nullptr);
+                tune_variant(s2, false);
             const uint32_t cur_waves = static_cast<uint32_t>(std::max<int>(0, v->info.max_waves));
             const uint32_t alt_waves =
                 v2 ? static_cast<uint32_t>(std::max<int>(0, v2->info.max_waves)) : 0u;
@@ -12653,6 +12713,12 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         }
     }
 
+    if (tune_skipped && std::getenv("NM_AIR_LOG_TUNE")) {
+        std::fprintf(stderr, "[NM-AIR] TUNE-BUDGET fn=%s instr=%u tries=%u skipped=%u ms=%.0f waves=%u pvt=%u\n",
+                     entry.func_name.c_str(), v->info.sizedwords / 2u, tune_tries, tune_skipped,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tune_start).count(),
+                     v->info.max_waves, v->pvtmem_size);
+    }
     res.ir3_bytes.resize(v->info.size);
     std::memcpy(res.ir3_bytes.data(), v->bin, v->info.size);
 
@@ -12717,6 +12783,8 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     if (entry.stage == AirStage::Compute && (v->cs.force_linear_dispatch || res.meta.uses_subgroups || res.meta.uses_simdgroup_matrix)) refl.flags |= NM_AIR_REFL_CS_FORCE_LINEAR;
     if (entry.stage == AirStage::Compute && v->cs.round_robin_mode)      refl.flags |= NM_AIR_REFL_CS_ROUND_ROBIN;
     if (entry.stage == AirStage::Compute && v->has_barrier)              refl.flags |= NM_AIR_REFL_CS_HAS_BARRIER;
+    if (entry.stage == AirStage::Compute && res.meta.group_blind && !v->has_barrier && v->shared_size == 0 &&
+        !res.meta.uses_shared_mem && !res.meta.uses_subgroups) refl.flags |= NM_AIR_REFL_CS_GROUP_BLIND;
     if (entry.stage == AirStage::Compute && nir_cs_writes_3d_image)      refl.flags |= NM_AIR_REFL_CS_WRITES_3D_IMAGE;
     if (entry.stage == AirStage::Compute) {
         refl.flags |= (ubo_div_refl.flags & (NM_AIR_REFL_CS_WGS_IDIV | NM_AIR_REFL_CS_WGS_LOOP));
@@ -12785,6 +12853,12 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     } else if (entry.stage == AirStage::Vertex) {
         refl.vs_vertex_id_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_VERTEX_ID);
         refl.vs_instance_id_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_INSTANCE_ID);
+        if (entry.patch_type != 0u) {
+            refl.ds_rel_patch_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_REL_PATCH_ID_IR3);
+            refl.ds_tess_coord_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_TESS_COORD);
+            refl.ds_primitive_param_vec4 = cs ? cs->allocs.consts[IR3_CONST_ALLOC_PRIMITIVE_PARAM].offset_vec4 : kInvalidReg;
+            refl.ds_patch = entry.patch_type;
+        }
         // Skip zero-initialized output holes (slot==0 == VARYING_SLOT_POS, regid==0xFC)
         // that ir3 `lower_binning` can leave if a non-position output preceded position.
         auto find_valid_output_regid = [&](gl_varying_slot slot) -> uint32_t {

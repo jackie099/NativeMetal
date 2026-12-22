@@ -12,6 +12,7 @@
 extern "C" {
 #endif
 
+#define NM_AIR_CHIP_ADRENO_725      UINT32_C(0x07030002)
 #define NM_AIR_CHIP_ADRENO_740      UINT32_C(0x43050a01)
 #define NM_AIR_CHIP_ADRENO_750      UINT32_C(0x43051401)
 #define NM_AIR_CABI_VERSION         UINT32_C(6) /* v6: runtime UBO integer-divisor specialization + global_addr_buffer_mask + is_constant_buffer */
@@ -93,6 +94,7 @@ enum NmAirReflectionFlags {
     NM_AIR_REFL_USES_SIMDGROUP_MATRIX = 1u << 26, /* Uses simdgroup_matrix_8x8 / async_copy (virtual 32-lane simdgroup) */
     NM_AIR_REFL_CS_WGS_IDIV        = 1u << 27, /* Compute divides by workgroup_size */
     NM_AIR_REFL_CS_WGS_LOOP        = 1u << 28, /* Compute loop step/bound depends on workgroup_size */
+    NM_AIR_REFL_CS_GROUP_BLIND     = 1u << 29, /* Compute cannot tell how its threads are grouped: the driver may change the threadgroup size */
 };
 
 typedef enum NmAirBindingKind {
@@ -188,6 +190,42 @@ typedef struct NmAirStitchGraph {
     uint32_t                   function_count;
 } NmAirStitchGraph;
 
+/* MTLStageInputOutputDescriptor of a compute pipeline, for kernels with [[stage_in]]. Clear it before use: the cache key takes all bytes. */
+// Buffer address table of a post-tessellation vertex function (bindless slot 31 of set 0), in bytes: 0 buffer addresses, 256 threadgroup
+// offsets, 400 the words of stage_in_word() (0, 1 address of the control point indices, 2 control points per patch, 4+k strides),
+// 544 NmAirTessDraw for the control shader.
+#define NM_AIR_TESS_DRAW_OFFSET 544u
+#define NM_AIR_TESS_TABLE_BYTES 592u
+typedef struct NmAirTessDraw {
+    uint64_t factors;         // address of the factors of patch 0, instance 0
+    uint32_t instance_stride; // bytes
+    uint32_t patch_stride;
+    uint64_t patch_indices;   // uint32_t per patch, or 0
+    float scale;
+    float max_factor;
+    uint32_t pow2;            // 1: round up to a power of two
+    uint32_t pad[3];
+} NmAirTessDraw;
+
+// One of the two shaders that the driver puts in front of a post-tessellation vertex function. Registers 0xFC: not used.
+#define NM_AIR_TESS_MAX_IMM 32u
+typedef struct NmAirTessStage {
+    uint32_t code[512];
+    uint32_t code_bytes, instrlen, constlen_vec4s, full_regs, half_regs, branchstack;
+    uint32_t merged_regs, early_preamble;
+    uint32_t output_dwords;    /* per vertex (vertex shader) or per patch (control shader) */
+    uint32_t header_regid, rel_patch_regid, primitive_regid, vertex_regid, instance_regid;
+    uint32_t primitive_param_vec4, primitive_map_vec4, primitive_map_dwords;
+    uint32_t driver_param_vec4, driver_param_dwords;
+    uint32_t imm_vec4, imm_dwords, imm[NM_AIR_TESS_MAX_IMM];
+} NmAirTessStage;
+
+typedef struct NmAirStageIn {
+    struct { uint8_t format, buffer, pad[2]; uint32_t offset; } attr[31];        /* MTLAttributeFormat, 0: not there */
+    struct { uint32_t stride, rate; uint8_t step, pad[3]; } layout[31];          /* MTLStepFunction; stride 0xffffffff: from the encoder */
+    uint8_t index_type, index_buffer, pad[2];                                    /* MTLIndexType */
+} NmAirStageIn;
+
 typedef struct NmAirCompileRequest {
     /* Provide EITHER metallib_bytes (+ function_name) OR bitcode_bytes directly
      * (or both NULL with stitched_functions for a standalone stitched entry function). */
@@ -226,6 +264,8 @@ typedef struct NmAirCompileRequest {
     uint32_t                         ubo_spec_slots[NM_AIR_MAX_UBO_DIV_SPECS];
     uint32_t                         ubo_spec_offsets[NM_AIR_MAX_UBO_DIV_SPECS];
     uint32_t                         ubo_spec_values[NM_AIR_MAX_UBO_DIV_SPECS];
+
+    const NmAirStageIn              *stage_in; /* Optional */
 } NmAirCompileRequest;
 
 /* Deterministic A740 bindless descriptor slot map (desc_set = 0 / 1):
@@ -375,11 +415,22 @@ typedef struct NmAirReflection {
     uint32_t constant_data_offset; /* Byte offset from binary_iova (v->info.constant_data_offset) */
     uint32_t constant_data_size;   /* Byte size of appended constant data (v->constant_data_size) */
 
-    /* Hardware CS system-value register / const offsets (0xFC = unused). */
-    uint32_t cs_local_id_regid;        /* SP_CS_WIE_CNTL_0.LOCALIDREGID */
-    uint32_t cs_wgid_constid;          /* SP_CS_WIE_CNTL_0.WGIDCONSTID (r48.x = 0xC0 on A740) */
-    uint32_t cs_wgsize_constid;        /* Driver-param const offset or 0xFC */
-    uint32_t cs_num_workgroups_constid;/* Driver-param const offset or 0xFC */
+    /* Hardware CS system-value register / const offsets (0xFC = unused). A post-tessellation vertex function (stage: vertex) uses the
+     * same four words for its own values, so the size of this struct and with it the shader cache stay as they are. */
+    union {
+        struct {
+            uint32_t cs_local_id_regid;        /* SP_CS_WIE_CNTL_0.LOCALIDREGID */
+            uint32_t cs_wgid_constid;          /* SP_CS_WIE_CNTL_0.WGIDCONSTID (r48.x = 0xC0 on A740) */
+            uint32_t cs_wgsize_constid;        /* Driver-param const offset or 0xFC */
+            uint32_t cs_num_workgroups_constid;/* Driver-param const offset or 0xFC */
+        };
+        struct {
+            uint32_t ds_rel_patch_regid;       /* VFD_CNTL_3.REGID_DSRELPATCHID */
+            uint32_t ds_tess_coord_regid;      /* VFD_CNTL_3.REGID_TESSX, y is the next register */
+            uint32_t ds_primitive_param_vec4;  /* const offset of the eight dwords for ir3's tessellation code */
+            uint32_t ds_patch;                 /* 0xFC: not a patch function; else type (1 triangle, 2 quad) */
+        };
+    };
 
     /* Hardware VS system-value & fixed-function output regids (0xFC = unused). */
     uint32_t vs_vertex_id_regid;       /* VFD_CNTL_1.REGID4VTX */
@@ -611,6 +662,9 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                            NmAirCompiledShader *out_shader);
 
 void        nm_air_shader_free(NmAirCompiledShader *shader);
+
+/* The vertex and the control shader (out[0], out[1]) for patches: quad 0 or 1. The same for every app function. disasm: optional, two strings to free(). */
+NmAirStatus nm_air_tess_stages(NmAirCompiler *compiler, int quad, NmAirTessStage out[2], char **disasm);
 
 /* Pure-C A740 VS -> VPC -> FS linkage helper matching Mesa ir3_link_shaders + tu_pipeline.cc. */
 NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,

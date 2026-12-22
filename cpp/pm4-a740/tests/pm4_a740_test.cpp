@@ -2551,6 +2551,8 @@ void test_phase3_layer3_ubwc4_layout_gmem_and_transitions(const char *rd_ubwc_pa
     auto batch = build_batch(as_gen, cmds, ress, {}, {}, payload);
     NmPm4SegmentedResult res{};
     NmPm4EmitConfig cfg{16384, 256, 1024, 128};
+    // Exercise the GMEM transition even when the default chooses sysmem.
+    cfg.flags |= NM_PM4_EMIT_FLAG_PREFER_GMEM_1X;
     assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
     assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
     if (rd_ubwc_path) {
@@ -13594,6 +13596,9 @@ void test_occlusion_queries() {
     };
 
     struct Pm4Stats {
+        uint32_t zpass_legacy = 0u;
+        uint32_t zpass_reduce = 0u;
+        uint32_t zpass_poll = 0u;
         uint32_t zpass_begin = 0u;
         uint32_t zpass_end = 0u;
         uint32_t sample_cntl_writes = 0u;
@@ -13632,9 +13637,11 @@ void test_occlusion_queries() {
             } else if (type == 7u) {
                 const uint32_t op = (hdr >> 16u) & 0x7Fu;
                 const uint32_t cnt = hdr & 0x7FFFu;
+                if (op == CP_WAIT_REG_MEM && cnt == 6u) ++s.zpass_poll;
                 if (op == CP_EVENT_WRITE7 && cnt >= 1u) {
                     const uint32_t ev0 = w[i + 1u];
                     const uint32_t ev = ev0 & 0xFFu;
+                    if (ev == ZPASS_DONE && cnt == 1u) ++s.zpass_legacy;
                     if (ev == ZPASS_DONE && cnt >= 3u && (ev0 & (1u << 12))) {
                         if ((ev0 & (1u << 13)) && (ev0 & (1u << 14))) {
                             s.zpass_end += 1u;
@@ -13656,6 +13663,7 @@ void test_occlusion_queries() {
                         s.mem_write_zero_vis += 1u;
                     }
                 } else if (op == CP_MEM_TO_MEM) {
+                    if (cnt == 9u && (w[i+1u] & CP_MEM_TO_MEM_0_NEG_C)) ++s.zpass_reduce;
                     if (cnt == 5u) s.m2m_1src += 1u;
                     if (cnt == 7u) s.m2m_2src += 1u;
                 } else if (op == CP_COND_WRITE5 && cnt == 8u) {
@@ -13823,6 +13831,26 @@ void test_occlusion_queries() {
         }
         return build_batch(as_gen, cmds, ress, rels, {}, pay);
     };
+
+    // FD725 lacks has_event_write_sample_count. Check two snapshots
+    // and one completion poll + subtraction per visibility interval.
+    {
+        auto b = build_oq_pass(NM_RENDER_MODE_SYSMEM, false, 256u, 256u,
+            {{NM_VISIBILITY_RESULT_COUNTING, 0ULL}, {NM_VISIBILITY_RESULT_COUNTING, 16ULL}},
+            true, true, true);
+        NmPm4EmitConfig cfg{65536u, 256u, 1024u, 128u, NM_ADRENO725_CHIP_ID, 0u};
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a740_emit_batch_with_oq(b.data(), b.size(), as_gen, &cfg, &oq_cfg, &res) == NM_EMIT_OK);
+        // The sole out-of-line block here is IR3 code for the startup dispatch.
+        assert(res.ib2_word_count == 32u && res.ib2_patch_count == 1u);
+        assert(res.ib2_words[0] == 0x00040000u && res.ib2_words[9] == 0x03000000u);
+        Pm4Stats st{};
+        scan_stream(res.words, res.word_count, st);
+        assert(st.zpass_begin == 0u && st.zpass_end == 0u);
+        assert(st.zpass_legacy == 4u && st.zpass_reduce == 2u && st.zpass_poll == 2u);
+        assert(st.sample_cntl_copy == 4u && st.mem_write_zero_scratch == 2u);
+        nm_pm4_a740_result_free(&res);
+    }
 
     // (b) Counting Reset + Counting Accumulate on SYSMEM (plus A2C dynamic LATE_Z toggle & oq_scratch BO ref).
     {
@@ -16185,7 +16213,7 @@ int main(int argc, char **argv) {
                                                .persp_division_disable = true).value);
         const uint32_t bit_z_clamp = static_cast<uint32_t>(GRAS_CL_CNTL(A7XX, .z_clamp_enable = true).value);
 
-        // 1. Default Metal viewport (flags=0) -> zscale=1.0, zoffset=0.0; NEG1_TO_1 -> zscale=0.5, zoffset=0.5.
+        // 1. Default Metal viewport (flags=0) -> zscale=1.0, zoffset=0.0; NEG1_TO_1 changes only the clip plane.
         NmViewportScissorPayload vp{};
         vp.width = 640.0f;
         vp.height = 480.0f;
@@ -16225,7 +16253,7 @@ int main(int argc, char **argv) {
             float f_zscale = 0.0f, f_zoff = 0.0f;
             std::memcpy(&f_zscale, &zscale_gl, 4);
             std::memcpy(&f_zoff, &zoff_gl, 4);
-            assert(f_zscale == 0.5f && f_zoff == 0.5f);
+            assert(f_zscale == 1.0f && f_zoff == 0.0f);
         }
 
         // 2. Depth-bias inline clip flags: NEG1_TO_1 clears ZERO_GB_SCALE_Z; VP_XFORM_DISABLE sets bypass bits.

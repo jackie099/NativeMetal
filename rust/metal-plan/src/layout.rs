@@ -4,18 +4,21 @@
 
 use native_metal_schema::{
     is_supported_adreno_chip, visibility_flags, ImageLayout, NmResourceDescriptor, PixelFormat,
-    ADRENO740_CHIP_ID, ADRENO740_LINEAR_ALIGN_BGRA8, ADRENO740_LINEAR_ALIGN_RGBA16F,
+    ADRENO725_CHIP_ID, ADRENO740_CHIP_ID, ADRENO740_LINEAR_ALIGN_BGRA8, ADRENO740_LINEAR_ALIGN_RGBA16F,
     ADRENO750_CHIP_ID, GOP_SCANOUT_HEIGHT, GOP_SCANOUT_STRIDE_BYTES, GOP_SCANOUT_WIDTH,
 };
 
-/// Adreno 740 (`0x43050a01`, FD740) / Adreno 750 (`0x43051401`, FD750) GMEM hardware constants
+/// FD725, FD740 and FD750 GMEM hardware constants
 /// locked to Mesa `85fda3b36405` (`freedreno_devices.py`, `tu_pass.cc:748-835`, `fd6_gmem_cache.h`).
+pub const ADRENO725_GMEM_USABLE_BYTES: u32 = 0x001F_8000; // 2 MiB - 4 * 8 KiB color CCU
 pub const ADRENO740_GMEM_USABLE_BYTES: u32 = 0x002F_4000; // 3 MiB - 48 KiB color CCU @ 0x2F4000
 pub const ADRENO750_GMEM_USABLE_BYTES: u32 = 0x002A_C000; // 3 MiB - 6*48 KiB VPC attr buf - 48 KiB color CCU
 
 #[inline]
 pub const fn gmem_usable_bytes_for_chip(chip_id: u32) -> u32 {
-    if chip_id == ADRENO750_CHIP_ID {
+    if chip_id == ADRENO725_CHIP_ID {
+        ADRENO725_GMEM_USABLE_BYTES
+    } else if chip_id == ADRENO750_CHIP_ID {
         ADRENO750_GMEM_USABLE_BYTES
     } else {
         ADRENO740_GMEM_USABLE_BYTES
@@ -1295,7 +1298,11 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
     }
 
     // Exact Mesa 85fda3b36405 tu_pass.cc:748-835 A740 GMEM block layout math.
-    let mut tile_align_w = ADRENO740_TILE_ALIGN_W;
+    let (mut tile_align_w, limit_w, limit_h) = if chip_id == ADRENO725_CHIP_ID {
+        (64, 1024, 1024)
+    } else {
+        (ADRENO740_TILE_ALIGN_W, ADRENO740_TILE_MAX_W, ADRENO740_TILE_MAX_H)
+    };
     let mut block_align_shift = 3u32;
     if min_cpp == 1 && (tile_align_w % 64) != 0 {
         tile_align_w *= 2;
@@ -1321,9 +1328,9 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
         max_pixels = max_pixels.min((nblocks * gmem_align) / cpp);
     }
 
-    let max_w = (ADRENO740_TILE_MAX_W.min(align_up_u32(render_w, tile_align_w)) / tile_align_w)
+    let max_w = (limit_w.min(align_up_u32(render_w, tile_align_w)) / tile_align_w)
         * tile_align_w;
-    let max_h = (ADRENO740_TILE_MAX_H.min(align_up_u32(render_h, tile_align_h)) / tile_align_h)
+    let max_h = (limit_h.min(align_up_u32(render_h, tile_align_h)) / tile_align_h)
         * tile_align_h;
     let mut best_w = 0u32;
     let mut best_h = 0u32;

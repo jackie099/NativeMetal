@@ -93,6 +93,7 @@ typedef struct NmPm4Ib2Patch {
 typedef struct NmPm4SegmentedResult {
     uint32_t *words;
     uint32_t word_count;
+    uint32_t chip_id; /* previously alignment padding on LP64 */
     NmIbSegmentDesc *segments;
     uint32_t segment_count;
     NmResourceToken *bo_refs;
@@ -158,6 +159,15 @@ NmEmitStatus nm_pm4_a740_write_rd(const NmPm4SegmentedResult *result, uint64_t b
 /* Pre-compile the immutable subset of a render pipeline's A740 register state into raw PM4
  * dwords for upload into a persistent state segment bound via `CP_SET_DRAW_STATE` (group_id=0).
  * Returns NM_EMIT_ERR_OUT_OF_CAPACITY if out_capacity_words is smaller than required. */
+NmEmitStatus nm_pm4_a740_compile_pso_draw_state_for_chip(
+    uint32_t chip_id,
+    const NmRenderPipelinePayload *pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2,
+    uint32_t *out_words,
+    uint32_t out_capacity_words,
+    uint32_t *out_word_count);
 NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
     const NmRenderPipelinePayload *pl,
     const NmRenderPipelineMrtExtPayload *mrt_ext,
@@ -240,6 +250,8 @@ typedef struct NmPm4LinearFbProbeEntry {
     uint32_t end_slot;
 } NmPm4LinearFbProbeEntry;
 
+/* Live switches for comparisons, 0 = default. */
+void nm_pm4_a740_pong_opts(uint32_t v);
 void nm_pm4_a740_linear_fb_adapt_arm(const uint64_t *promote_sigs, uint32_t promote_count,
                                      const uint64_t *cooldown_sigs, uint32_t cooldown_count,
                                      uint64_t probe_ts_va, uint32_t max_slots);

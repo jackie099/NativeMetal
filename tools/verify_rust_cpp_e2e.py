@@ -105,7 +105,9 @@ def main() -> int:
             "CP_LOAD_STATE6_FRAG",
             "RM6_COMPUTE",
             "CP_EXEC_CS",
-            "CACHE_FLUSH7",
+            # The A740 fast path cleans UCHE writes. Only the conservative
+            # barrier path issues a full UCHE flush for this fixture.
+            "event CACHE_FLUSH7" if os.getenv("NATIVE_METAL_DISABLE_FAST_SYNC", "0")[:1] not in ("", "0") else "event CACHE_CLEAN",
             "CACHE_INVALIDATE7",
             "CP_MEM_WRITE",
             "CP_MEM_TO_MEM",
@@ -208,7 +210,6 @@ def main() -> int:
             "MODE = RM6_BIN_RENDER_START",
             "USES_GMEM",
             "TYPE = BLIT_EVENT_CLEAR",
-            "TYPE = BLIT_EVENT_LOAD",
             "TYPE = BLIT_EVENT_STORE",
             "CCU_RESOLVE",
             "CCU_END_RESOLVE_GROUP",
@@ -223,7 +224,9 @@ def main() -> int:
                 raise SystemExit(f"Missing expected GMEM token '{expected}' in cffdump output:\n{decoded_gmem}")
         tiles = decoded_gmem.count("MODE = RM6_BIN_RENDER_START")
         draws = decoded_gmem.count("opcode: CP_DRAW_INDX_OFFSET")
-        assert tiles == 5 and draws == 5, f"Expected 5 tiles & 5 draw replays, got tiles={tiles} draws={draws}"
+        # The second, load-only color pass now runs directly in sysmem.
+        assert "TYPE = BLIT_EVENT_LOAD" not in decoded_gmem
+        assert tiles == 3 and draws == 4, f"Expected 3 tile draws and 1 sysmem draw, got tiles={tiles} draws={draws}"
 
         # 6. Phase 3 Layer 3 E2E: Rust metal-plan UBWC 4.0 (LINEAR<->UBWC4 + GMEM+UBWC4) -> C++ pm4-a740 -> Mesa cffdump!
         batch_ubwc = td_path / "rust_ubwc4.batch"
@@ -244,7 +247,7 @@ def main() -> int:
             ],
             check=True,
         )
-        subprocess.run([str(cli_bin), str(batch_ubwc), "7", str(out_ubwc_rd)], check=True)
+        subprocess.run([str(cli_bin), str(batch_ubwc), "7", str(out_ubwc_rd)], check=True, env=dict(os.environ, NATIVE_METAL_PREFER_GMEM_1X="1"))
         proc_ubwc = subprocess.run(
             [str(GOLDEN_CFFDUMP), "--no-color", str(out_ubwc_rd)],
             capture_output=True,
@@ -321,7 +324,8 @@ def main() -> int:
             "TPL1_A2D_SRC_TEXTURE_BASE: 0x1000000",
             "FMT6_16_16_16_16_FLOAT",
             "SAMPLES_AVERAGE",
-            "CACHE_FLUSH7",
+            # The fast path resolves via CCU. This pass has no dirty UAVs.
+            "event CACHE_FLUSH7" if os.getenv("NATIVE_METAL_DISABLE_FAST_SYNC", "0")[:1] not in ("", "0") else "event CCU_RESOLVE_CLEAN",
         ):
             if expected not in decoded_l5:
                 raise SystemExit(f"Missing expected Layer 4+5 token '{expected}' in cffdump output:\n{decoded_l5}")

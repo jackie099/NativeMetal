@@ -285,6 +285,64 @@ uint32_t IbWriter::current_segment_relocs() const {
     return batch_.segments.back().reloc_count;
 }
 
+// Mesa 85fda3b tu_init_cmdbuf_start_a725_quirk (MIT). Keep the 5
+// instructions in this submission's BO, padded to a complete 16-instruction
+// group. The same checked relocation path as outlined descriptors supplies
+// the aligned SP_CS_BASE. BR/LPAC execute the dispatch, BV skips it.
+NmEmitStatus IbWriter::emit_a725_startup() {
+    static constexpr uint32_t shader[32] = {
+        0x00040000,0x40600000, 0x00050001,0x40600001,
+        0x00060002,0x40600002, 0x00070003,0x40600003, 0,0x03000000,
+    };
+    uint32_t src = 0;
+    auto st = append_ib2_block(shader, 32, &src);
+    if (st != NM_EMIT_OK) return st;
+    const uint32_t cond[] = {
+        CP_COND_REG_EXEC_0_MODE(THREAD_MODE) | CP_COND_REG_EXEC_0_BR | CP_COND_REG_EXEC_0_LPAC, 0
+    };
+    st = emit_pkt7(CP_COND_REG_EXEC, cond, 2);
+    if (st != NM_EMIT_OK) return st;
+    const size_t start = batch_.words.size();
+    const fd_reg_pair regs[] = {
+        SP_UPDATE_CNTL(A7XX, .vs_state=true,.hs_state=true,.ds_state=true,.gs_state=true,
+                       .fs_state=true,.gfx_uav=true,.cs_bindless=255,.gfx_bindless=255),
+        SP_CS_CONST_CONFIG(A7XX, .constlen=4,.enabled=true),
+        A6XX_SP_CS_CONFIG(.enabled=true),
+        A6XX_SP_CS_CNTL_0(.threadmode=MULTI,.threadsize=THREAD128,.mergedregs=true),
+        A6XX_SP_CS_CNTL_1(.shared_size=1),
+        SP_CS_KERNEL_GROUP_X(A7XX,.dword=1), SP_CS_KERNEL_GROUP_Y(A7XX,.dword=1),
+        SP_CS_KERNEL_GROUP_Z(A7XX,.dword=1), A6XX_SP_CS_INSTR_SIZE(.sp_cs_instr_size=1),
+        A6XX_SP_CS_TSIZE(.dword=0), A6XX_SP_CS_USIZE(.dword=0),
+        SP_CS_WGE_CNTL(A7XX,.linearlocalidregid=252,.threadsize=THREAD128,
+                        .workgrouprastorderzfirsten=true,.wgtilewidth=4,.wgtileheight=17),
+        A6XX_SP_CS_WIE_CNTL_0(.wgidconstid=207,.wgsizeconstid=192,
+                               .wgoffsetconstid=252,.localidregid=252),
+        SP_CS_WIE_CNTL_1(A7XX,.linearlocalidregid=252,.threadsize=THREAD128,
+                          .workitemrastorder=WORKITEMRASTORDER_TILED),
+        SP_CS_HYSTERESIS(A7XX,.dword=0),
+        SP_CS_NDRANGE_0(A7XX,.kerneldim=3,.localsizex=255,.localsizey=1,.localsizez=1),
+        SP_CS_NDRANGE_1(A7XX,.globalsize_x=3072), SP_CS_NDRANGE_2(A7XX,.globaloff_x=0),
+        SP_CS_NDRANGE_3(A7XX,.globalsize_y=1), SP_CS_NDRANGE_4(A7XX,.globaloff_y=0),
+        SP_CS_NDRANGE_5(A7XX,.globalsize_z=1), SP_CS_NDRANGE_6(A7XX,.globaloff_z=0),
+        SP_CS_NDRANGE_7(A7XX,.localsizex=255),
+        A6XX_SP_CS_PROGRAM_COUNTER_OFFSET(.dword=0)
+    };
+    for (const auto &r : regs) {
+        st = emit_reg32(r);
+        if (st != NM_EMIT_OK) return st;
+    }
+    const uint32_t zero[2]{};
+    const auto dst = current_segment_dwords()+1u;
+    st = emit_pkt4(REG_A6XX_SP_CS_BASE, zero, 2);
+    if (st != NM_EMIT_OK) return st;
+    batch_.ib2_patches.push_back({batch_.segments.back().ib_index, dst, src, 32});
+    const uint32_t exec[] = {0, CP_EXEC_CS_1_NGROUPS_X(12), CP_EXEC_CS_2_NGROUPS_Y(1), CP_EXEC_CS_3_NGROUPS_Z(1)};
+    st = emit_pkt7(CP_EXEC_CS, exec, 4);
+    if (st != NM_EMIT_OK) return st;
+    batch_.words[start-1] = RENDER_MODE_CP_COND_REG_EXEC_1_DWORDS(uint32_t(batch_.words.size()-start));
+    return NM_EMIT_OK;
+}
+
 NmEmitStatus IbWriter::open_segment(bool is_continuation) {
     if (batch_.segments.size() >= limits_.max_segments) {
         return NM_EMIT_ERR_SEGMENT_LIMIT_EXCEEDED;
@@ -421,7 +479,17 @@ NmEmitStatus IbWriter::close_current_segment(bool emit_post_barrier, bool is_fin
     }
     if (emit_post_barrier && limits_.emit_ib1_preamble && batch_.segments.back().word_count > 0) {
         batch_.segments.back().flags |= NM_IB_SEG_HAS_POST_BARRIER;
-        if (is_final_segment && !is_a750() && !fast_sync_disabled() && !fast_submit_end_disabled()) {
+        if (chip_id() == NM_ADRENO725_CHIP_ID) {
+            // Stage4 segment boundary, including out-of-pass A2D writes.
+            for (uint32_t ev : {CCU_CLEAN_COLOR, CCU_CLEAN_DEPTH, CCU_RESOLVE_CLEAN, CACHE_FLUSH7}) {
+                auto st = emit_pkt7(CP_EVENT_WRITE7, &ev, 1);
+                if (st != NM_EMIT_OK) return st;
+            }
+            auto st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+            st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+        } else if (is_final_segment && !is_a750() && !fast_sync_disabled() && !fast_submit_end_disabled()) {
             NmEmitStatus st = emit_a740_submit_end_sync();
             if (st != NM_EMIT_OK) return st;
         } else {
@@ -1077,20 +1145,25 @@ NmEmitStatus IbWriter::emit_a740_uche_coherent_barrier() {
 }
 
 NmEmitStatus IbWriter::emit_a740_cp_blit_pre_sync() {
-    if (barrier_wfi_done_ && (dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) == 0u) {
-        return NM_EMIT_OK;
-    }
     struct ScopedBarrierEmit {
         bool &flag;
         explicit ScopedBarrierEmit(bool &f) : flag(f) { flag = true; }
         ~ScopedBarrierEmit() { flag = false; }
     } scoped_guard(in_barrier_emit_);
+    // CP_MEMCPY runs in the prefetch half of the command processor, which does not stop at CP_WAIT_FOR_IDLE. Without
+    // CP_WAIT_FOR_ME the copy reads the first rows before the drawing ahead of it is in memory, however full the barrier is
+    // (notes/metal-suite/mscopy/rows.m; Mesa tu_device.cc does the same before it copies timestamps).
+    if (barrier_wfi_done_ && (dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) == 0u) {
+        return emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+    }
     if (!barrier_wfi_done_) {
         NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
         barrier_wfi_done_ = true;
     }
-    return emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+    NmEmitStatus st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    return emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
 }
 
 NmEmitStatus IbWriter::emit_a740_cp_blit_post_sync() {
@@ -1446,7 +1519,7 @@ NmEmitStatus IbWriter::emit_a750_post_generic_clear_sync() {
 NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_reads, bool clean_ccu,
                                             uint32_t src_stages, uint32_t dst_stages,
                                             uint32_t resource_hints) {
-    const bool fast_sync = !fast_sync_disabled();
+    const bool fast_sync = chip_id() != NM_ADRENO725_CHIP_ID && !fast_sync_disabled();
     const uint64_t b_idx = g_fs_barriers.fetch_add(1u, std::memory_order_relaxed) + 1u;
     if (log_fast_sync_enabled()) {
         constexpr uint32_t kDiagSpStages = NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT;
@@ -2335,7 +2408,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     //    CCU_INVALIDATE_DEPTH + CCU_INVALIDATE_COLOR, so skip those 4 redundant packets + first
     //    WFI while keeping LRZ_CACHE_INVALIDATE + SP_UPDATE_CNTL + single WFI!
     const bool fast_prologue =
-        !is_a750() && !present_only_ && !fast_sync_disabled() && !fast_static_init_disabled() &&
+        chip_id() == NM_ADRENO740_CHIP_ID && !present_only_ && !fast_sync_disabled() && !fast_static_init_disabled() &&
         (batch_.segments.size() == 1u);
     NmEmitStatus st = NM_EMIT_OK;
     if (!fast_prologue) {
@@ -2400,34 +2473,35 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         if (!e || !e[0]) return 0x00800000u; // Stock OPD2404 KGSL gen7_9_1 (1u << 23)
         return static_cast<uint32_t>(strtoul(e, nullptr, 0));
     }();
+    const auto &p = profile(chip_id());
     const struct fd_reg_pair static_pkt4[] = {
         RB_CCU_CNTL(
             A7XX,
             .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
             .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_FULL,
         ),
-        UCHE_CACHE_WAYS(A7XX, .dword = a750 ? sA750UcheWays : 0x00040004u),
-        A6XX_TPL1_DBG_ECO_CNTL(.linear_mipmap_fallback_in_blocks = true, .dword = 0x11100000u),
+        UCHE_CACHE_WAYS(A7XX, .dword = a750 ? sA750UcheWays : p.uche_ways),
+        A6XX_TPL1_DBG_ECO_CNTL(.linear_mipmap_fallback_in_blocks = true, .dword = p.tpl1),
         // Preserve 0x000c0700 (TP_UBWC_FLAG_HINT | bit 19) on Adreno 750 so TPL1
         // and BLIT_OP_SCALE match RB_CMP_DBG_ECO_CNTL bit 19 when decoding UBWC 4.0 flag buffers.
-        A6XX_TPL1_DBG_ECO_CNTL1(.dword = a750 ? 0x000c0700u : 0x00000724u),
-        A6XX_SP_CHICKEN_BITS(.eolm_enable = true, .dword = a750 ? 0x10000400u : 0x10001400u),
-        SP_CHICKEN_BITS_1(A7XX, .dword = a750 ? 0x00400000u : 0x00400400u),
-        SP_CHICKEN_BITS_2(A7XX, .dword = a750 ? 0x00431800u : 0x00430800u),
-        SP_CHICKEN_BITS_3(A7XX, .dword = a750 ? 0x00800000u : 0u),
-        SP_HLSQ_DBG_ECO_CNTL(A7XX, .dword = 0u),
+        A6XX_TPL1_DBG_ECO_CNTL1(.dword = p.tpl1_hint),
+        A6XX_SP_CHICKEN_BITS(.eolm_enable = true, .dword = p.sp0),
+        SP_CHICKEN_BITS_1(A7XX, .dword = p.sp1),
+        SP_CHICKEN_BITS_2(A7XX, .dword = p.sp2),
+        SP_CHICKEN_BITS_3(A7XX, .dword = p.sp3),
+        SP_HLSQ_DBG_ECO_CNTL(A7XX, .dword = p.hlsq),
         A6XX_SP_DBG_ECO_CNTL(.dword = 0x10000000u),
         PC_MODE_CNTL(A7XX, .dword = a750 ? 0x00003f1fu : 0x00001f1fu),
-        PC_DBG_ECO_CNTL(A7XX, .dword = 0x00100000u),
-        PC_UNKNOWN_9E24(A7XX, .dword = a750 ? 0x01585600u : 0x21585600u),
-        VFD_DBG_ECO_CNTL(A7XX, .dword = 0x00008000u),
+        PC_DBG_ECO_CNTL(A7XX, .dword = p.pc_dbg),
+        PC_UNKNOWN_9E24(A7XX, .dword = p.pc_9e24),
+        VFD_DBG_ECO_CNTL(A7XX, .dword = p.vfd),
         SP_ISDB_CNTL(A7XX, .dword = 0u),
         SP_UNKNOWN_AE6A(A7XX, .dword = 0u),
         SP_HLSQ_TIMEOUT_THRESHOLD_DP(A7XX, .dword = 0x00000080u),
         SP_HLSQ_DBG_ECO_CNTL_1(A7XX, .dword = 0u),
         A6XX_SP_NC_MODE_CNTL_2(.dword = 0u),
         A6XX_SP_PERFCTR_SHADER_MASK(.dword = 0x3fu),
-        GRAS_DBG_ECO_CNTL(A7XX, .dword = 0x00004800u),
+        GRAS_DBG_ECO_CNTL(A7XX, .dword = p.gras),
         A6XX_RB_DBG_ECO_CNTL(.dword = a750 ? 0x00000001u : 0u),
         A6XX_RB_RBP_CNTL(.dword = 0u),
         RB_CCU_DBG_ECO_CNTL(A7XX, .dword = a750 ? 0x02082000u : 0x02080000u),
@@ -2442,15 +2516,30 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         RB_BIN_FOVEAT(A7XX, .dword = 0u),
         RB_A2D_DEST_BUFFER_ARRAY_PITCH(A7XX, .dword = 0u),
     };
+    // tu6_init_static_regs: three non-context RB writes belong to BR only.
+    // A7xx gen1 has no hardware bin scaling.
+    const bool gen1 = chip_id() == NM_ADRENO725_CHIP_ID;
     for (const auto &r : static_pkt4) {
+        if (gen1) {
+            if (r.reg == GRAS_BIN_FOVEAT(A7XX).reg || r.reg == RB_BIN_FOVEAT(A7XX).reg)
+                continue;
+            if (r.reg == A6XX_RB_DBG_ECO_CNTL().reg || r.reg == A6XX_RB_RBP_CNTL().reg ||
+                r.reg == RB_UNKNOWN_8E09(A7XX).reg) {
+                const uint32_t cond[] = {
+                    CP_COND_REG_EXEC_0_MODE(THREAD_MODE) | CP_COND_REG_EXEC_0_BR,
+                    RENDER_MODE_CP_COND_REG_EXEC_1_DWORDS(2)};
+                st = emit_pkt7(CP_COND_REG_EXEC, cond, 2);
+                if (st != NM_EMIT_OK) return st;
+            }
+        }
         st = emit_reg32(r);
         if (st != NM_EMIT_OK) return st;
     }
 
     const uint32_t uche_0e10_to_0e12[3] = {
         0u,
-        a750 ? 0x00000080u : 0u,
-        a750 ? 0x40000000u : 0u,
+        p.uche_11,
+        p.uche_12,
     };
     st = emit_pkt4(REG_A7XX_UCHE_UNKNOWN_0E10, uche_0e10_to_0e12, 3);
     if (st != NM_EMIT_OK) return st;
@@ -2555,6 +2644,10 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         st = emit_reg32(r);
         if (st != NM_EMIT_OK) return st;
     }
+    if (gen1) {
+        st = emit_reg32(SP_REG_PROG_ID_3(A7XX, .dword = 0xfc));
+        if (st != NM_EMIT_OK) return st;
+    }
     const auto qbuf_base = __GRAS_QUALITY_BUFFER_BASE<A7XX>({.qword = 0u});
     const uint32_t qbuf_zero[2] = {0u, 0u};
     st = emit_pkt4(qbuf_base.reg, qbuf_zero, 2);
@@ -2588,7 +2681,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     // On Adreno 750 (a7xx_gen3, has_gmem_vpc_attr_buf = true), initialize Sysmem CCU + VPC
     // attribute buffer registers on CP_SET_THREAD_BOTH before switching to BR-only
     // (Mesa 85fda3b36405 tu_cmd_buffer.cc:2501-2502).
-    if (a750) {
+    if (a750 || p.startup_cs) {
         const auto ccu_sys = RB_CCU_CACHE_CNTL(
             A7XX,
             .depth_offset_hi = 0,
@@ -2596,21 +2689,27 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
             .depth_cache_size = CCU_CACHE_SIZE_FULL,
             .depth_offset = 0,
             .color_cache_size = CCU_CACHE_SIZE_FULL,
-            .color_offset = 0x180000u,
+            .color_offset = p.sys_color(),
         );
         st = emit_reg32(ccu_sys);
         if (st != NM_EMIT_OK) return st;
-        st = emit_a750_vpc_attr_buf(false, true);
+        st = p.startup_cs ? emit_a725_startup() : emit_a750_vpc_attr_buf(false, true);
         if (st != NM_EMIT_OK) return st;
     }
 
+    if (gen1) {
+        // Prime both engines even when all subsequent work is BR-only.
+        const uint32_t offset[] = {CP_BV_BR_COUNT_OPS_0_OP(PIPE_SET_BR_OFFSET), 1};
+        st = emit_pkt7(CP_BV_BR_COUNT_OPS, offset, 2);
+        if (st != NM_EMIT_OK) return st;
+    }
     // After shared BOTH-thread static init completes:
     // - On Adreno 750 with a double-buffered VSC BO (>= 82 MiB) and NM_A750_CONCURRENT_BIN != 0,
     //   arm Hardware Concurrent Binning (BV + BR) with BR_OFFSET = 2, initialize shared on-chip
     //   barrier slot 4 to 0 while paused, then enter BR WITHOUT CONCURRENT_BIN_DISABLE!
     // - Otherwise switch to BR-only with CONCURRENT_BIN_DISABLE (Mesa tu_cmd_buffer.cc:2536).
     const bool enable_cb =
-        a750 && a750_concurrent_bin_enabled() &&
+        a750 && a750_concurrent_bin_enabled() && !std::getenv("NM_PONG_NO_CB") &&
         limits_.vsc_bo_va != 0ULL &&
         limits_.vsc_bo_bytes >= NM_A750_VSC_CB_MIN_BO_BYTES;
     if (enable_cb) {
@@ -2923,6 +3022,7 @@ NmEmitStatus IbWriter::finish(SegmentedBatch &out) {
         NmEmitStatus st = close_current_segment(true, true);
         if (st != NM_EMIT_OK) return st;
     }
+    batch_.chip_id = limits_.chip_id;
     out = std::move(batch_);
     return NM_EMIT_OK;
 }

@@ -52,10 +52,20 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
         !zero(7))
         return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"unsupported imageblock operation "+name);
     const bool is_f32 = contains(name, ".v4f32") || contains(name, ".v2f32") || contains(name, ".f32");
-    const unsigned count = (contains(name, ".v4f16") || contains(name, ".v4f32")) ? 4u :
+    // Integer pixels: ".v4i16" and so on, the "i16" before it is the type of the coordinates. Signed or not: only the texture's type says it.
+    const std::string pixel = name.substr(name.rfind('.') + 1);
+    const bool is_int = !contains(pixel, "f");
+    bool is_signed = false;
+    if (is_int) for (const auto &in : entry_.inputs)
+        if (in.kind == AirArgKind::Texture && in.location_index == args[0].ptr.metal_index)
+            is_signed = !contains(in.type_name, "<u");
+    const unsigned count = is_int ? (contains(pixel, "v4") ? 4u : contains(pixel, "v2") ? 2u : 1u) :
+                           (contains(name, ".v4f16") || contains(name, ".v4f32")) ? 4u :
                            (contains(name, ".v2f16") || contains(name, ".v2f32")) ? 2u :
                            (contains(name, ".f16")   || contains(name, ".f32"))   ? 1u : 0u;
-    const unsigned elem_bytes = is_f32 ? 4u : 2u;
+    const unsigned elem_bytes = is_f32 || (is_int && contains(pixel, "i32")) ? 4u : 2u;
+    if (is_int && !contains(pixel, "i32") && !contains(pixel, "i16"))
+        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"unsupported imageblock pixel type "+name);
     uint64_t region=0;
     if (!count || count*elem_bytes>imageblock_stride_ || !eval_const_u64(args[2].ssa,region) ||
         (region && !vec2(4)))
@@ -93,12 +103,12 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
     struct _nir_load_shared_indices load{};
     load.align_mul=elem_bytes;
     nir_def *v=_nir_build_load_shared(&b_,count,elem_bytes*8u,address,load);
-    nir_def *color=resize_vec(is_f32 ? v : nir_f2f32(&b_,v),4);
+    nir_def *color=resize_vec(is_int ? (is_signed ? nir_i2i32(&b_,v) : nir_u2u32(&b_,v)) : is_f32 ? v : nir_f2f32(&b_,v),4);
     nir_def *coord=resize_vec(nir_iadd(&b_,dst,delta),4);
     struct _nir_bindless_image_store_indices write{};
     write.image_dim=GLSL_SAMPLER_DIM_2D;
     write.format=PIPE_FORMAT_NONE;
-    write.src_type=nir_type_float32;
+    write.src_type=is_int ? (is_signed ? nir_type_int32 : nir_type_uint32) : nir_type_float32;
     _nir_build_bindless_image_store(&b_,texture,coord,nir_imm_int(&b_,0),color,nir_imm_int(&b_,0),write);
     nir_pop_loop(&b_,x.first);
     nir_pop_loop(&b_,y.first);

@@ -53,7 +53,7 @@ COMMON_FLAGS=(
 )
 
 OBJS=()
-for f in mtlb_parser.cpp bitcode_reader.cpp air_metadata.cpp air_to_nir.cpp ir3_pipeline.cpp air_to_nir_cabi.cpp air_cache.cpp; do
+for f in mtlb_parser.cpp bitcode_reader.cpp air_metadata.cpp air_to_nir.cpp ir3_pipeline.cpp tess_stages.cpp air_to_nir_cabi.cpp air_cache.cpp; do
   echo "Compiling $f -> arm64e..."
   xcrun --sdk macosx clang++ "${COMMON_FLAGS[@]}" -c "$WORK/src_tree/src/$f" -o "$WORK/obj/${f%.cpp}.o"
   lipo -info "$WORK/obj/${f%.cpp}.o"

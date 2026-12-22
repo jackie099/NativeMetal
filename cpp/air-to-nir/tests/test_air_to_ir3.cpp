@@ -114,7 +114,13 @@ int main(int argc, char **argv) {
     // Contract 7 negative check: tampered SHA-256 rejected
     {
         std::vector<uint8_t> tampered = boundary_bytes;
-        tampered[tampered.size() - 64] ^= 0x55u;
+        // New MTLB files have a trailer after the last hashed module.
+        uint64_t start = 0, length = 0;
+        if (tampered.size() < 88) return 1;
+        std::memcpy(&start, tampered.data()+72, 8);
+        std::memcpy(&length, tampered.data()+80, 8);
+        if (start > tampered.size() || length < 64 || length > tampered.size()-start) return 1;
+        tampered[start + length - 64] ^= 0x55u;
         NmAirCompileRequest req{};
         req.metallib_bytes = tampered.data();
         req.metallib_size = tampered.size();
@@ -984,7 +990,7 @@ int main(int argc, char **argv) {
                 }
 
                 // v9 (#555): QuartzCore buffer_image_blit_frag_{lph,lpf} read uchar* A8 masks via SSBO;
-                // must emit ldib.b.untyped.1d.u16 (never ldib.b.typed.1d.u16 against FMT6_16_UINT).
+                // must emit ldib.b.untyped.1d.u16 or read-only isam.v (never ldib.b.typed.1d.u16 against FMT6_16_UINT).
                 for (const char *bfn : {"buffer_image_blit_frag_lph", "buffer_image_blit_frag_lpf"}) {
                     NmAirCompileRequest br{};
                     br.metallib_bytes = mblob.data(); br.metallib_size = mblob.size();
@@ -994,13 +1000,14 @@ int main(int argc, char **argv) {
                     const NmAirStatus bst = nm_air_compile(compiler, &br, &bs);
                     const std::string d = bs.disasm_utf8 ? bs.disasm_utf8 : "";
                     if (bst != NM_AIR_OK ||
-                        d.find("ldib.b.untyped.1d.u16") == std::string::npos ||
+                        (d.find("ldib.b.untyped.1d.u16") == std::string::npos &&
+                         d.find("isam.v.base1 (u16)") == std::string::npos) ||
                         d.find("ldib.b.typed.1d") != std::string::npos ||
                         d.find("stib.b.typed.1d") != std::string::npos) {
                         std::fprintf(stderr, "[FAIL] v9 QuartzCore %s emitted typed.1d or failed (st=%d)\n", bfn, bst);
                         ++failures;
                     } else {
-                        std::printf("[PASS] v9 QuartzCore FS %-28s ir3=%uB (ldib.b.untyped.1d.u16, 0 typed.1d)\n",
+                        std::printf("[PASS] v9 QuartzCore FS %-28s ir3=%uB (u16 untyped load or read-only isam.v, 0 typed.1d)\n",
                                     bfn, static_cast<unsigned>(bs.ir3_byte_count));
                     }
                     nm_air_shader_free(&bs);
@@ -1036,10 +1043,11 @@ int main(int argc, char **argv) {
                 const NmAirStatus st4 = run_rb_fc("accumulator_color_fragment_depth", 0, 0, 0, 0, s_d0);
                 const NmAirStatus st5 = run_rb_fc("accumulator_color_fragment_depth", 0, 0, 0, 0x80u, s_d1);
 
+                // This is the sole live texture. The compact bindless allocator assigns slot 0.
                 bool found_dest_tex6 = false;
                 for (uint32_t bi = 0; bi < s_dtex.reflection.binding_count; ++bi) {
                     const auto &b = s_dtex.reflection.bindings[bi];
-                    if (b.kind == NM_AIR_BIND_TEXTURE && b.metal_index == 6u && b.desc_slot == 38u) found_dest_tex6 = true;
+                    if (b.kind == NM_AIR_BIND_TEXTURE && b.metal_index == 6u && b.desc_slot == 0u) found_dest_tex6 = true;
                 }
                 bool found_fb2 = false;
                 for (uint32_t bi = 0; bi < s_fb2.reflection.binding_count; ++bi) {
@@ -1058,7 +1066,7 @@ int main(int argc, char **argv) {
                                  s_d0.reflection.flags, s_d1.reflection.flags);
                     ++failures;
                 } else {
-                    std::printf("[PASS] v7 RenderBox dynamic attrs+preds: MRT2(0x%x) dest_tex@6(slot=38) fb2@2(slot=194) depth_off=%d depth_on=%d\n",
+                    std::printf("[PASS] v7 RenderBox dynamic attrs+preds: MRT2(0x%x) dest_tex@6(slot=0) fb2@2(slot=194) depth_off=%d depth_on=%d\n",
                                 s_mrt2.reflection.fs_mrt_written_mask,
                                 (s_d0.reflection.flags & NM_AIR_REFL_WRITES_DEPTH) ? 1 : 0,
                                 (s_d1.reflection.flags & NM_AIR_REFL_WRITES_DEPTH) ? 1 : 0);
@@ -1207,7 +1215,7 @@ int main(int argc, char **argv) {
             }
 
             // v9 (#555): RenderBox mask_* + uber_fragment read uchar* coverage masks from buffer(2);
-            // verify ALL 10 compile cleanly with ldib.b.untyped.1d.u16 and ZERO ldib/stib.b.typed.1d!
+            // verify ALL 10 compile cleanly with u16 loads and ZERO ldib/stib.b.typed.1d!
             {
                 const char *v9_rb_fns[10] = {
                     "mask_accumulate_fragment",
@@ -1239,7 +1247,8 @@ int main(int argc, char **argv) {
                     const NmAirStatus mst = nm_air_compile(compiler, &mr, &ms);
                     const std::string d = ms.disasm_utf8 ? ms.disasm_utf8 : "";
                     if (mst != NM_AIR_OK ||
-                        d.find("ldib.b.untyped.1d.u16") == std::string::npos ||
+                        (d.find("ldib.b.untyped.1d.u16") == std::string::npos &&
+                         d.find("isam.v.base1 (u16)") == std::string::npos) ||
                         d.find("ldib.b.typed.1d") != std::string::npos ||
                         d.find("stib.b.typed.1d") != std::string::npos) {
                         std::fprintf(stderr, "[FAIL] v9 RenderBox %s emitted typed.1d or failed (st=%d err=%s)\n",
@@ -1251,7 +1260,7 @@ int main(int argc, char **argv) {
                     nm_air_shader_free(&ms);
                 }
                 if (v9_rb_ok == 10) {
-                    std::printf("[PASS] v9 RenderBox mask_* + uber_fragment (10/10): ldib.b.untyped.1d.u16, 0 typed.1d\n");
+                    std::printf("[PASS] v9 RenderBox mask_* + uber_fragment (10/10): u16 untyped load or read-only isam.v, 0 typed.1d\n");
                 }
             }
         }

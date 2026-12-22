@@ -104,6 +104,9 @@ enum NmPrimitiveType {
     NM_PRIM_TRIANGLE_STRIP = 4,
     NM_PRIM_LINE_LOOP      = 5,
     NM_PRIM_TRIANGLE_FAN   = 6,
+    /* Patch draws of a tessellation pipeline (vertex count = patch count). */
+    NM_PRIM_PATCH_TRIANGLE = 7,
+    NM_PRIM_PATCH_QUAD     = 8,
 };
 
 enum NmCullMode {
@@ -267,6 +270,7 @@ enum NmIbSegmentFlags {
 #define NM_DEPTH_BIAS_FLAG_FRONT_CW             (1u << 5)
 #define NM_DEPTH_BIAS_FLAG_DEPTH_CLIP_NEG1_TO_1 (1u << 6)
 #define NM_DEPTH_BIAS_FLAG_VP_XFORM_DISABLE     (1u << 7)
+#define NM_DEPTH_BIAS_LINE_WIDTH_SHIFT          16u /* line width in 1/64 pixel, 0: one pixel */
 
 typedef enum NmEmitStatus {
     NM_EMIT_OK                                = 0,
@@ -471,6 +475,10 @@ typedef struct NmDepthStencilPayload {
     uint32_t stencil_back_word;
     uint32_t stencil_read_write_mask;
     uint32_t stencil_ref;
+    uint32_t depth_bounds_enable;
+    uint32_t depth_bound_min; /* float bits */
+    uint32_t depth_bound_max; /* float bits */
+    uint32_t reserved;
 } NmDepthStencilPayload;
 
 typedef struct NmFsPrefetchCmd {
@@ -537,6 +545,9 @@ typedef struct NmRenderPipelineMrtState {
 #define NM_EXT2_FLAG_DEPTH_CLIP_NEG1_TO_1  (1u << 7)
 #define NM_EXT2_FLAG_LOGIC_OP_SHIFT        8u
 #define NM_EXT2_FLAG_LOGIC_OP_MASK       (0xFu << NM_EXT2_FLAG_LOGIC_OP_SHIFT)
+/* A NmRenderPipelineTessExtPayload follows the ext2 payload (never together with a binning
+ * payload); the "vertex shader" of the pipeline is then the domain shader. */
+#define NM_EXT2_FLAG_TESSELLATION        (1u << 12)
 
 typedef struct NmRenderPipelineMrtExtPayload {
     uint32_t mrt_count;
@@ -605,6 +616,56 @@ typedef struct NmRenderPipelineBinningExtPayload {
     uint16_t binning_vfd_dst_regid[16];
 } NmRenderPipelineBinningExtPayload;
 
+/* One of the two shaders the driver puts in front of a patch function. Constant offsets are in
+ * vec4s, 0xFFFFFFFF = the shader has none. */
+typedef struct NmTessStagePayload {
+    uint64_t va;
+    uint32_t instrlen;
+    uint32_t constlen_vec4s;
+    uint32_t full_regs;
+    uint32_t half_regs;
+    uint32_t branchstack;
+    uint32_t early_preamble;
+    uint32_t output_dwords;
+    uint32_t header_regid;
+    uint32_t rel_patch_regid;
+    uint32_t primitive_regid;
+    uint32_t vertex_regid;
+    uint32_t instance_regid;
+    uint32_t primitive_param_vec4;
+    uint32_t primitive_map_vec4;
+    uint32_t primitive_map_dwords;
+    uint32_t driver_param_vec4;
+    uint32_t driver_param_dwords;
+    uint32_t imm_vec4;
+    uint32_t imm_dwords;
+    uint32_t reserved;
+    uint32_t imm[16];
+} NmTessStagePayload;
+
+enum NmTessSpacing {
+    NM_TESS_SPACING_EQUAL           = 0,
+    NM_TESS_SPACING_FRACTIONAL_ODD  = 1,
+    NM_TESS_SPACING_FRACTIONAL_EVEN = 2,
+};
+
+/* Tessellation half of a render pipeline (NM_EXT2_FLAG_TESSELLATION). */
+typedef struct NmRenderPipelineTessExtPayload {
+    NmTessStagePayload vs;
+    NmTessStagePayload hs;
+    uint64_t tess_bo_va;               /* NM_TESS_BO_BYTES: factors, then patch parameters */
+    uint32_t quad;                     /* 0: triangle patches, 1: quad patches */
+    uint32_t spacing;                  /* NmTessSpacing */
+    uint32_t output_ccw;               /* winding of the generated triangles */
+    uint32_t ds_rel_patch_regid;
+    uint32_t ds_tess_coord_regid;
+    uint32_t ds_primitive_param_vec4;
+} NmRenderPipelineTessExtPayload;
+
+#define NM_TESS_FACTOR_BYTES 0x2000u
+#define NM_TESS_PARAM_BYTES  0x20000u
+#define NM_TESS_BO_BYTES     (NM_TESS_FACTOR_BYTES + NM_TESS_PARAM_BYTES)
+
 /* Phase 3 Layer 6: Hardware A2D linear mipmap generation payload for NM_CMD_BLIT_GENERATE_MIPMAPS. */
 typedef struct NmMipmapGenPayload {
     uint64_t base_va;
@@ -647,7 +708,7 @@ NM_STATIC_ASSERT(sizeof(NmViewportScissorPayload) == 64, "NmViewportScissorPaylo
 NM_STATIC_ASSERT(sizeof(NmVertexBufferBinding) == 24, "NmVertexBufferBinding must be 24 bytes");
 NM_STATIC_ASSERT(sizeof(NmVertexAttributeDesc) == 16, "NmVertexAttributeDesc must be 16 bytes");
 NM_STATIC_ASSERT(sizeof(NmVertexInputPayload) == 656, "NmVertexInputPayload must be 656 bytes");
-NM_STATIC_ASSERT(sizeof(NmDepthStencilPayload) == 32, "NmDepthStencilPayload must be 32 bytes");
+NM_STATIC_ASSERT(sizeof(NmDepthStencilPayload) == 48, "NmDepthStencilPayload must be 48 bytes");
 NM_STATIC_ASSERT(sizeof(NmFsPrefetchCmd) == 16, "NmFsPrefetchCmd must be 16 bytes");
 NM_STATIC_ASSERT(sizeof(NmFsPrefetchPayload) == 80, "NmFsPrefetchPayload must be 80 bytes");
 NM_STATIC_ASSERT(sizeof(NmRenderPipelineMrtState) == 16, "NmRenderPipelineMrtState must be 16 bytes");
@@ -666,6 +727,8 @@ NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, clip_mask) == 40, "ext2.c
 NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, ext2_flags) == 52, "ext2.ext2_flags");
 NM_STATIC_ASSERT(sizeof(NmRenderPipelineBinningExtPayload) == 56, "NmRenderPipelineBinningExtPayload must be 56 bytes");
 NM_STATIC_ASSERT(offsetof(NmRenderPipelineBinningExtPayload, binning_sds_va) == 0, "binning.binning_sds_va");
+NM_STATIC_ASSERT(sizeof(NmTessStagePayload) == 152, "NmTessStagePayload must be 152 bytes");
+NM_STATIC_ASSERT(sizeof(NmRenderPipelineTessExtPayload) == 336, "NmRenderPipelineTessExtPayload must be 336 bytes");
 NM_STATIC_ASSERT(offsetof(NmRenderPipelineBinningExtPayload, binning_sds_dwords) == 8, "binning.binning_sds_dwords");
 NM_STATIC_ASSERT(offsetof(NmRenderPipelineBinningExtPayload, binning_vs_dp_offset) == 12, "binning.binning_vs_dp_offset");
 NM_STATIC_ASSERT(offsetof(NmRenderPipelineBinningExtPayload, binning_vs_dp_dwords) == 16, "binning.binning_vs_dp_dwords");

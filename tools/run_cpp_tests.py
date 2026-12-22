@@ -8,7 +8,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-GOLDEN_CFFDUMP = Path("/home/rinnrei/Project/23-Temp/sheng-gpu-golden-capture/tools/cffdump")
+import os
+GOLDEN_CFFDUMP = Path(os.environ.get("NM_CFFDUMP", "cffdump"))
 GOLDEN_IR3_DIR = Path("/home/rinnrei/Project/23-Temp/sheng-gpu-golden-capture/04_turnip_pm4_ir3/ir3")
 
 
@@ -155,7 +156,9 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             "SP_CS_NDRANGE_7",
             "CP_EXEC_CS",
             "CP_EVENT_WRITE7",
-            "CACHE_FLUSH7",
+            # The A740 fast path cleans UCHE writes. Only the conservative
+            # barrier path issues a full UCHE flush for this fixture.
+            "event CACHE_FLUSH7" if os.getenv("NATIVE_METAL_DISABLE_FAST_SYNC", "0")[:1] not in ("", "0") else "event CACHE_CLEAN",
             "CACHE_INVALIDATE7",
             "CP_MEM_WRITE",
             "CP_MEM_TO_MEM",

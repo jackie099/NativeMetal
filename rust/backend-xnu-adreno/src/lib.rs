@@ -9,6 +9,7 @@
 //!   before GPU use and `dc civac` (clean+invalidate) after GPU writes.
 
 pub mod abi;
+pub mod capture;
 pub mod transport;
 
 use core::sync::atomic::{fence, AtomicU32, Ordering};
@@ -615,6 +616,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             return Err(XnuAdrenoError::UnsupportedChip(dev_info.chip_id));
         }
 
+        if dev_info.chip_id == native_metal_schema::ADRENO725_CHIP_ID &&
+            (dev_info.gmem_bytes != 0x200000 || dev_info.gmem_base != 0 ||
+             dev_info.uche_trap_base != 0x1_ffff_ffff_f000 || dev_info.ubwc_version != 4 ||
+             dev_info.highest_bank_bit != 16 || dev_info.ubwc_swizzle != 6 || dev_info.macrotile_mode != 1) {
+            return Err(XnuAdrenoError::AbiMismatch("pong GMEM/UCHE/UBWC profile"));
+        }
         let iova_alloc = IovaAllocator::new(dev_info.va_start, dev_info.va_size)?;
 
         let q_req = NativeAdrenoAbiQueue { queue: 0 };
@@ -3009,6 +3016,11 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                                 && ((ib1_words[ib1_off - 1] >> 22) * 16) == p.ib2_word_count
                             {
                                 Some((ib1_off - 2, ib1_off + 2))
+                            } else if self.device_info().chip_id == native_metal_schema::ADRENO725_CHIP_ID
+                                && ib1_words[ib1_off - 1] == 0x48a9_b402 // SP_CS_BASE, count 2
+                                && p.ib2_word_count == 32
+                            {
+                                Some((ib1_off - 1, ib1_off + 2))
                             } else if ib1_words[ib1_off - 1] == SP_PS_TEXMEMOBJ_BASE_PKT4_HDR_2
                                 && (p.ib2_word_count % 16) == 0
                                 && p.ib2_word_count <= 128
@@ -3158,6 +3170,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                             core::ptr::copy_nonoverlapping(hi.as_ptr(), dst.add(4), 4);
                         }
                     }
+                    capture::save(idx, seg_iova, seg.ib1_words, seg.ib2_words, prep.total_bytes, &prep.placed_ib2, &prep.patch_entries);
                     sub.buffers[idx] = NativeAdrenoAbiSubmitBuffer {
                         handle: ring_handle,
                         iova: seg_iova,
@@ -3358,6 +3371,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 arm64_clean_dcache_range(ptr, total_bytes);
                 self.cpu_clean_count += 1;
             }
+            capture::save(idx, iova, seg.ib1_words, seg.ib2_words, prep.total_bytes, &prep.placed_ib2, &prep.patch_entries);
             sub.buffers[idx] = NativeAdrenoAbiSubmitBuffer {
                 handle,
                 iova,
@@ -3760,6 +3774,11 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                                 && ((ib1_words[ib1_off - 1] >> 22) * 16) == p.ib2_word_count
                             {
                                 Some((ib1_off - 2, ib1_off + 2))
+                            } else if self.device_info().chip_id == native_metal_schema::ADRENO725_CHIP_ID
+                                && ib1_words[ib1_off - 1] == 0x48a9_b402 // SP_CS_BASE, count 2
+                                && p.ib2_word_count == 32
+                            {
+                                Some((ib1_off - 1, ib1_off + 2))
                             } else if ib1_words[ib1_off - 1] == SP_PS_TEXMEMOBJ_BASE_PKT4_HDR_2
                                 && (p.ib2_word_count % 16) == 0
                                 && p.ib2_word_count <= 128
@@ -3910,6 +3929,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                             core::ptr::copy_nonoverlapping(hi.as_ptr(), dst.add(4), 4);
                         }
                     }
+                    capture::save(idx, seg_iova, seg.ib1_words, seg.ib2_words, prep.total_bytes, &prep.placed_ib2, &prep.patch_entries);
                     sub.buffers[idx] = NativeAdrenoAbiSubmitBuffer {
                         handle: ring_handle,
                         iova: seg_iova,
@@ -4105,6 +4125,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     arm64_clean_dcache_range(ptr, total_bytes);
                     self.cpu_clean_count += 1;
                 }
+                capture::save(idx, iova, seg.ib1_words, seg.ib2_words, prep.total_bytes, &prep.placed_ib2, &prep.patch_entries);
                 sub.buffers[idx] = NativeAdrenoAbiSubmitBuffer {
                     handle,
                     iova,
@@ -6661,6 +6682,32 @@ mod tests {
         assert_eq!(reasons2, 1 << 4);
         assert_eq!(backend.transport().last_manifest_accesses.len(), NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES);
         let _ = backend.retire(f2).unwrap();
+    }
+
+    #[test]
+    fn fd725_startup_relocates_shader_inside_bo_and_submits_flex() {
+        let mut tr = MockXnuTransport::default();
+        tr.params_flags |= params_flags::SUBMIT_MANIFEST | params_flags::SUBMIT_MANIFEST_SEED
+            | params_flags::SUBMIT_MANIFEST_FLEX;
+        let mut backend = XnuAdrenoBackend::new(tr, 1).unwrap();
+        let words = [0x48a9_b402, 0, 0];
+        let shader = [0x1234_5678; 32];
+        let patches = [Ib2Patch { ib1_word_offset: 1, ib2_word_offset: 0, ib2_word_count: 32 }];
+        let submit = |b: &mut XnuAdrenoBackend<MockXnuTransport>| {
+            b.submit_ib_segments_with_manifest(
+                &[IbSubmitSegment { ib1_words: &words, ib2_words: &shader, ib2_patches: &patches }],
+                &[], None, 5_000_000_000)
+        };
+        assert!(submit(&mut backend).is_err()); // FD740 rejects the extra relocation.
+        backend.dev_info.chip_id = native_metal_schema::ADRENO725_CHIP_ID;
+        let fence = submit(&mut backend).unwrap();
+        assert_eq!(backend.transport().manifest_flex_submit_calls, 1);
+        let sb = backend.transport().last_submitted_buffers[0];
+        let data = backend.transport().bo_bytes(sb.handle).unwrap();
+        assert_eq!(sb.bytes, 12);
+        assert_eq!(u64::from_le_bytes(data[4..12].try_into().unwrap()), sb.iova + 64);
+        assert_eq!(&data[64..192], &0x1234_5678u32.to_le_bytes().repeat(32));
+        backend.retire(fence).unwrap();
     }
 
     #[test]

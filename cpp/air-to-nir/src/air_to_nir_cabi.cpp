@@ -6,6 +6,7 @@
 #include "air_to_nir_internal.hpp"
 
 #include <algorithm>
+#include <csetjmp>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -265,7 +266,7 @@ extern "C" {
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler) {
     if (!out_compiler) return NM_AIR_ERR_INVALID_ARGUMENT;
     *out_compiler = nullptr;
-    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {
+    if (chip_id != NM_AIR_CHIP_ADRENO_725 && chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
 
@@ -291,6 +292,8 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         // Adreno 750 (a7xx_gen3) keeps early preambles enabled by default; allow opt-out via
         // NM_AIR_DISABLE_EARLY_PREAMBLE=1 for A/B debugging.
         ctx->dev_info.props.has_early_preamble = !early_preamble_disabled();
+    } else if (chip_id == NM_AIR_CHIP_ADRENO_725) {
+        ctx->dev_info.props.has_early_preamble = false;
     } else if (chip_id == NM_AIR_CHIP_ADRENO_740 &&
                (!a740_early_preamble_enabled() || early_preamble_disabled())) {
         // On Adreno 740 (a7xx_gen2), keep standard wave-0 preambles (`has_early_preamble = false`)
@@ -317,6 +320,8 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     }
     struct ir3_compiler_options opts{};
     opts.disable_cache = true;
+    // NativeMetal never uploads ir3's pushed UBO ranges itself, so every chip needs the ldc.k
+    // copy that ir3 emits into the shader preamble (as Turnip does, tu_device.cc:2980).
     opts.push_ubo_with_preamble = true;
     opts.bindless_fb_read_descriptor = -1;
     opts.bindless_fb_read_slot = -1;
@@ -359,6 +364,13 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         ir3_compiler_destroy(ctx->ir3);
         std::free(ctx);
         return NM_AIR_ERR_IR3_COMPILE_FAILED;
+    }
+    // FD725: ir3_nir_opt_preamble used to end in an assertion of the predicate allocator on one QuartzCore shader, and was
+    // off for this chip until Mesa's fix 7e40a35059 came in. It matters a lot: without it a shader reads its constant buffers
+    // again for every pixel, through the texture units. NM_AIR_NO_PREAMBLE=1 switches it off again. The key has a "-nopre" then.
+    // ir3_compiler_create() reloads this flag word, so set it after the last create. Do NOT clear compiler->has_preamble.
+    if (chip_id == NM_AIR_CHIP_ADRENO_725 && std::getenv("NM_AIR_NO_PREAMBLE")) {
+        ir3_shader_debug = static_cast<enum ir3_shader_debug>(ir3_shader_debug | IR3_DBG_NOPREAMBLE);
     }
     if (ctx->ir3->gen >= 7) {
         // Adreno 750 (0x43051401) selective hardware hazard workaround:
@@ -425,6 +437,15 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     return NM_AIR_OK;
 }
 
+NmAirStatus nm_air_tess_stages(NmAirCompiler *compiler, int quad, NmAirTessStage out[2], char **disasm) {
+    if (!compiler || !out) return NM_AIR_ERR_INVALID_ARGUMENT;
+#ifdef NM_AIR_HAS_MESA
+    return nm::air::build_tess_stages(compiler->ir3, quad != 0, out, disasm) ? NM_AIR_OK : NM_AIR_ERR_IR3_COMPILE_FAILED;
+#else
+    return NM_AIR_ERR_BACKEND_UNAVAILABLE;
+#endif
+}
+
 void nm_air_compiler_destroy(NmAirCompiler *compiler) {
     if (!compiler) return;
 #ifdef NM_AIR_HAS_MESA
@@ -458,6 +479,9 @@ const char *nm_air_compiler_revision(void) {
         }
         std::string base(no_pre ? (no_alias ? kRevisionNoAliasRtNoPre : kRevisionAliasRtNoPre)
                                 : (no_alias ? kRevisionNoAliasRtPre : kRevisionAliasRtPre));
+        // The key names the compiler, not its code: raise this with every change that can alter a shader, and bake again
+        // (pack-ms.sh). Otherwise the phone goes on using shaders of the old compiler from its disk cache.
+        base += "+pong11";
         const char *w128_env = std::getenv("NM_AIR_W128_MAX_REG");
         int w128_cap = 20;
         if (w128_env && w128_env[0]) {
@@ -614,7 +638,7 @@ const char *nm_air_compiler_revision(void) {
             return e && e[0] != '\0' && e[0] != '0';
         };
         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
-        std::string tag = "air-to-nir-v121-tpcap" + std::to_string(fstpcap) +
+        std::string tag = "air-to-nir-v121-p2-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (force_fine_deriv) tag += "-finederiv";
@@ -628,6 +652,7 @@ const char *nm_air_compiler_revision(void) {
         if (env_off("NM_AIR_SINK_LOOP_SFU")) tag += "-nosinksfu";
         if (env_off("NM_AIR_UBO_DIV_SPEC")) tag += "-noubodiv";
         if (env_off("NM_AIR_PROMOTE_RO_SSBO_TO_UBO")) tag += "-noroubo";
+        if (std::getenv("NM_AIR_NO_PREAMBLE")) tag += "-nopre";
         if (env_off("NM_AIR_SMALL_TPG_SINGLE")) tag += "-nosmtpg";
         if (env_off("NM_AIR_CS_SINGLE_LOW_OCC")) tag += "-nolowocc";
         if (env_on("NM_AIR_RO_GLOBAL_PER_SLOT")) tag += "-rogl";
@@ -2031,11 +2056,11 @@ void nm_air_free_inspected_argument_buffer(NmAirInspectedArgBuf *argbuf) {
     std::memset(argbuf, 0, sizeof(*argbuf));
 }
 
-NmAirStatus nm_air_compile(NmAirCompiler *compiler,
-                           const NmAirCompileRequest *req,
-                           NmAirCompiledShader *out_shader) {
-    if (!compiler || !req || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
-    std::memset(out_shader, 0, sizeof(*out_shader));
+// plain: without the optional loop passes and the search for better variants.
+static NmAirStatus compile_request(NmAirCompiler *compiler,
+                                   const NmAirCompileRequest *req,
+                                   NmAirCompiledShader *out_shader,
+                                   bool plain) {
 
     if ((req->func_constant_count > 0 && !req->func_constants) ||
         (req->linked_function_count > 0 && !req->linked_functions) ||
@@ -2068,6 +2093,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     };
 
     nm::air::LoweringOptions lopts;
+    lopts.plain = plain;
     lopts.allow_fp16 = (req->flags & NM_AIR_FLAG_ALLOW_FP16) != 0;
     lopts.bindless = (req->flags & NM_AIR_FLAG_BINDLESS) != 0;
     lopts.fs_desc_set_1 = (req->flags & NM_AIR_FLAG_FS_DESC_SET_1) != 0;
@@ -2083,6 +2109,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                : ((req->flags & NM_AIR_FLAG_RASTER_SAMPLES_2) ? 2u : 1u));
     for (int i = 0; i < 3; ++i) lopts.local_size_override[i] = req->local_size_override[i];
     lopts.global_addr_buffer_mask = req->global_addr_buffer_mask;
+    lopts.stage_in = req->stage_in;
     if (req->ubo_spec_count > NM_AIR_MAX_UBO_DIV_SPECS) {
         out_shader->error_detail_utf8 = dup_string("ubo_spec_count exceeds NM_AIR_MAX_UBO_DIV_SPECS");
         return NM_AIR_ERR_INVALID_ARGUMENT;
@@ -2698,6 +2725,51 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     }
 
     return NM_AIR_OK;
+}
+
+// The net of this thread's running compile, see compile_net.hpp.
+struct CompileNet {
+    jmp_buf jump;
+    CompileNet *outer;
+    char why[512];
+};
+static thread_local CompileNet *t_net;
+
+__attribute__((noreturn)) void __assert_rtn(const char *, const char *, int, const char *);
+[[noreturn]] void nm_air_net_assert(const char *func, const char *file, int line, const char *what) {
+    CompileNet *net = t_net;
+    if (!net) __assert_rtn(func, file, line, what);
+    const char *base = file ? std::strrchr(file, '/') : nullptr;
+    std::snprintf(net->why, sizeof(net->why), "internal compiler check failed: %s (%s, %s:%d)", what ? what : "?",
+                  func ? func : "?", base ? base + 1 : (file ? file : "?"), line);
+    _longjmp(net->jump, 1);
+}
+[[noreturn]] void nm_air_net_abort(void) { nm_air_net_assert("abort", nullptr, 0, "abort"); }
+[[noreturn]] void nm_air_net_exit(int code) { nm_air_net_assert("exit", nullptr, code, "exit"); }
+
+NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+                           const NmAirCompileRequest *req,
+                           NmAirCompiledShader *out_shader) {
+    if (!compiler || !req || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
+    // A caught fault jumps over the C++ and Mesa frames of the compile: what they own stays allocated (a few hundred KiB for
+    // a shader that failed), no lock is left behind. The second try leaves out the optional passes, which is where most
+    // faults were.
+    CompileNet net;
+    net.outer = t_net;
+    net.why[0] = '\0';
+    for (volatile int plain = 0; plain < 2; plain = plain + 1) {
+        std::memset(out_shader, 0, sizeof(*out_shader));
+        t_net = &net;
+        if (_setjmp(net.jump) == 0) {
+            const NmAirStatus st = compile_request(compiler, req, out_shader, plain != 0);
+            t_net = net.outer;
+            return st;
+        }
+        t_net = net.outer;
+    }
+    std::memset(out_shader, 0, sizeof(*out_shader));
+    out_shader->error_detail_utf8 = dup_string(net.why);
+    return NM_AIR_ERR_IR3_COMPILE_FAILED;
 }
 
 void nm_air_shader_free(NmAirCompiledShader *shader) {

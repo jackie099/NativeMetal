@@ -88,6 +88,7 @@ def build_worker(mesa_src, mesa_bld, out_bin):
         os.path.join(AIR_DIR, "src", "air_metadata.cpp"),
         os.path.join(AIR_DIR, "src", "air_to_nir.cpp"),
         os.path.join(AIR_DIR, "src", "ir3_pipeline.cpp"),
+        os.path.join(AIR_DIR, "src", "tess_stages.cpp"),
         os.path.join(AIR_DIR, "src", "air_to_nir_cabi.cpp"),
         os.path.join(AIR_DIR, "src", "air_cache.cpp"),
         os.path.join(AIR_DIR, "tools", "nm_air_precompile.cpp"),

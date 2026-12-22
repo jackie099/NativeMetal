@@ -103,6 +103,9 @@ pub enum PrimitiveType {
     TriangleStrip = 4,
     LineLoop = 5,
     TriangleFan = 6,
+    /// Patch draws of a tessellation pipeline (vertex count = patch count).
+    PatchTriangle = 7,
+    PatchQuad = 8,
 }
 
 #[repr(u32)]
@@ -542,7 +545,40 @@ pub struct NmDepthStencilPayload {
     pub stencil_back_word: u32,
     pub stencil_read_write_mask: u32,
     pub stencil_ref: u32,
+    pub depth_bounds_enable: u32,
+    pub depth_bound_min: u32,
+    pub depth_bound_max: u32,
+    pub reserved: u32,
 }
+
+/// Mirror of the C `NmTessStagePayload`.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NmTessStagePayload {
+    pub va: u64,
+    /// `instrlen` .. `reserved` of the C struct, in order; the planner only passes them on.
+    pub words: [u32; 20],
+    pub imm: [u32; 16],
+}
+
+/// Mirror of the C `NmRenderPipelineTessExtPayload` (follows the ext2 payload of a pipeline bind
+/// when `ext2_flags` has `NM_EXT2_FLAG_TESSELLATION`).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NmRenderPipelineTessExtPayload {
+    pub vs: NmTessStagePayload,
+    pub hs: NmTessStagePayload,
+    pub tess_bo_va: u64,
+    pub quad: u32,
+    pub spacing: u32,
+    pub output_ccw: u32,
+    pub ds_rel_patch_regid: u32,
+    pub ds_tess_coord_regid: u32,
+    pub ds_primitive_param_vec4: u32,
+}
+
+/// `ext2_flags` bit: a `NmRenderPipelineTessExtPayload` follows the ext2 payload.
+pub const NM_EXT2_FLAG_TESSELLATION: u32 = 1 << 12;
 
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -819,7 +855,12 @@ const _: () = {
     assert!(size_of::<NmVertexBufferBinding>() == 24 && align_of::<NmVertexBufferBinding>() == 8);
     assert!(size_of::<NmVertexAttributeDesc>() == 16 && align_of::<NmVertexAttributeDesc>() == 4);
     assert!(size_of::<NmVertexInputPayload>() == 656 && align_of::<NmVertexInputPayload>() == 8);
-    assert!(size_of::<NmDepthStencilPayload>() == 32 && align_of::<NmDepthStencilPayload>() == 4);
+    assert!(size_of::<NmDepthStencilPayload>() == 48 && align_of::<NmDepthStencilPayload>() == 4);
+    assert!(size_of::<NmTessStagePayload>() == 152 && align_of::<NmTessStagePayload>() == 8);
+    assert!(
+        size_of::<NmRenderPipelineTessExtPayload>() == 336
+            && align_of::<NmRenderPipelineTessExtPayload>() == 8
+    );
     assert!(size_of::<NmFsPrefetchCmd>() == 16 && align_of::<NmFsPrefetchCmd>() == 4);
     assert!(size_of::<NmFsPrefetchPayload>() == 80 && align_of::<NmFsPrefetchPayload>() == 4);
     assert!(size_of::<NmRenderPipelineMrtState>() == 16 && align_of::<NmRenderPipelineMrtState>() == 4);

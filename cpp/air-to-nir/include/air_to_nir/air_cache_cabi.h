@@ -75,6 +75,13 @@ NmAirStatus nm_air_compile_cached(NmAirCompiler *compiler,
                                   NmAirCompiledShader *out_shader,
                                   int *out_cache_hit);
 
+/* Record a compile request (and, once, the library it needs) in dir, to compile the same shader again elsewhere.
+ * NM_AIR_CACHE_STORED: written, _HIT: was there, _MISS: refers to other functions, not recorded. */
+NmAirCacheStatus nm_air_request_save(const char *dir,
+                                     uint32_t chip_id,
+                                     const NmAirCacheKey *key,
+                                     const NmAirCompileRequest *req);
+
 #ifdef __cplusplus
 }
 #endif

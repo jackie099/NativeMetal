@@ -239,7 +239,8 @@ unsafe extern "C" {
         opcode_out: *mut u32,
     ) -> i32;
     fn nm_pm4_a740_last_error_detail() -> *const core::ffi::c_char;
-    fn nm_pm4_a740_compile_pso_draw_state(
+    fn nm_pm4_a740_compile_pso_draw_state_for_chip(
+        chip_id: u32,
         pl: *const native_metal_schema::NmRenderPipelinePayload,
         mrt_ext: *const native_metal_schema::NmRenderPipelineMrtExtPayload,
         link_ext: *const native_metal_schema::NmRenderPipelineLinkageExtPayload,
@@ -3306,7 +3307,33 @@ fn resource_create_view_impl(
                                 p.pixel_pitch == stride_bytes
                                     && view_size_bytes >= u64::from(p.layer_size)
                             })))));
-        if !d32fs8_plane_ok && !full_surface_ok && !tiled63_subview_ok && !ubwc4_subview_ok {
+        // A multisampled TILE6_3 slice seen as single-sample with pixels of N times the size, for copies from and to
+        // buffers: the tile layout depends on bytes per pixel times samples only, so both must come out the same.
+        let samples_as_pixels_ok = parent_samples > 1
+            && parent_desc.layout == ImageLayout::Tiled6_3 as u16
+            && view_layout == ImageLayout::Tiled6_3 as u16
+            && (parent_bw, parent_bh, view_bw, view_bh) == (1, 1, 1, 1)
+            && parent_bpb > 0
+            && view_bpb == parent_bpb * parent_samples
+            && width == parent_desc.width
+            && height == parent_desc.height
+            && stride_bytes == parent_desc.stride_bytes
+            && (byte_offset & 4095) == 0
+            && metal_plan::compute_tiled63_layout(width, height, parent_desc.pixel_format, parent_samples, 1)
+                .zip(metal_plan::compute_tiled63_layout(width, height, pixel_format, 1, 1))
+                .is_some_and(|(pt, vt)| {
+                    pt.pixel_pitch == vt.pixel_pitch
+                        && pt.height_align == vt.height_align
+                        && pt.layer_size == vt.layer_size
+                        && vt.pixel_pitch == stride_bytes
+                        && view_size_bytes == u64::from(vt.layer_size)
+                });
+        if !d32fs8_plane_ok
+            && !full_surface_ok
+            && !tiled63_subview_ok
+            && !ubwc4_subview_ok
+            && !samples_as_pixels_ok
+        {
             g.last_error = format!(
                 "tiled/ubwc view mismatch parent_layout={} view_layout={} off={} sz={}/{} {}x{} vs {}x{} stride={}/{} bpb={}/{}",
                 parent_desc.layout, view_layout, byte_offset, view_size_bytes, parent_desc.gpu_addr.size_bytes,
@@ -4713,7 +4740,8 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         {
             let st = unsafe {
-                nm_pm4_a740_compile_pso_draw_state(
+                nm_pm4_a740_compile_pso_draw_state_for_chip(
+                    d.chip_id,
                     &pso_pl,
                     mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
                     link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
@@ -5681,6 +5709,8 @@ fn map_prim_type(v: u32) -> Option<PrimitiveType> {
         4 => Some(PrimitiveType::TriangleStrip),
         5 => Some(PrimitiveType::LineLoop),
         6 => Some(PrimitiveType::TriangleFan),
+        7 => Some(PrimitiveType::PatchTriangle),
+        8 => Some(PrimitiveType::PatchQuad),
         _ => None,
     }
 }
@@ -6427,7 +6457,7 @@ impl VertexInput {
                 buffer: token_from_raw(0, 0, 0, 0),
                 offset: 0,
                 stride: 0,
-                per_instance: false,
+                per_instance: 0,
             }; 16],
             sizes: [0; 16],
             attrs: [VertexAttributeSpec {
@@ -6449,7 +6479,7 @@ impl VertexInput {
                 buffer: token_from_raw(v.token_id, v.token_generation, v.token_kind, v.token_flags),
                 offset: v.offset,
                 stride: v.stride,
-                per_instance: v.per_instance != 0,
+                per_instance: v.per_instance,
             };
             if vi.has_sizes {
                 vi.sizes[i] = unsafe { *binding_sizes.add(i) };
@@ -6863,6 +6893,7 @@ pub extern "C" fn nm_v2_batch_set_depth_stencil_ex(
             stencil_back_write_mask: back_write_mask,
             stencil_ref: front_ref,
             stencil_back_ref: back_ref,
+            depth_bounds: None,
         };
         match p.set_depth_stencil_state(ds) {
             Ok(()) => NM_V2_OK,
@@ -7515,7 +7546,12 @@ pub extern "C" fn nm_v2_pipeline_cache_key_digest_ex(
             Vec::new()
         };
         let key = PipelineCacheKeyInput {
-            chip_id: ADRENO740_CHIP_ID,
+            // Both Objective-C PSO builders put the device ID in the low word.
+            chip_id: if native_metal_schema::is_supported_adreno_chip(driver_feature_bits as u32) {
+                driver_feature_bits as u32
+            } else {
+                ADRENO740_CHIP_ID
+            },
             compiler_rev: rev_str.to_string(),
             shader_abi,
             shader_content_hash: sh,
@@ -8986,6 +9022,10 @@ pub struct NmV2DrawBundle {
     pub stencil_front_ref: u8,
     pub stencil_back_ref: u8,
     pub _pad_ds: [u8; 2],
+    pub depth_bounds_enable: u32,
+    pub depth_bound_min: f32,
+    pub depth_bound_max: f32,
+    pub _pad_bounds: u32,
     // Graphics bindless slots (up to 2: set 0 + set 1)
     pub bindless: [NmV2BindlessBundleSlot; 2],
     // Embedded VS / FS constant UBOs
@@ -9074,6 +9114,33 @@ pub struct NmV2DrawBundle {
 pub extern "C" fn nm_v2_cached_render_pipeline_create(
     template_bnd: *const NmV2DrawBundle,
 ) -> *mut NmV2CachedRenderPipeline {
+    cached_render_pipeline_create(template_bnd, None)
+}
+
+/// A tessellation pipeline: `vs_*` of the template is the patch function (domain shader) and `tess`
+/// the rest of the state. The two resources hold the driver's vertex and hull shaders and the
+/// tessellation memory (`NM_TESS_BO_BYTES`). Such a pipeline exists only as a cached one.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_cached_render_pipeline_create_tess(
+    template_bnd: *const NmV2DrawBundle,
+    tess: *const native_metal_schema::NmRenderPipelineTessExtPayload,
+    shaders: *const NmResourceToken,
+    tess_bo: *const NmResourceToken,
+) -> *mut NmV2CachedRenderPipeline {
+    if tess.is_null() || shaders.is_null() || tess_bo.is_null() {
+        return core::ptr::null_mut();
+    }
+    let (pl, bos) = unsafe { (*tess, [*shaders, *tess_bo]) };
+    if bos.iter().any(|b| b.id == 0) || pl.quad > 1 || pl.spacing > 2 {
+        return core::ptr::null_mut();
+    }
+    cached_render_pipeline_create(template_bnd, Some((pl, bos)))
+}
+
+fn cached_render_pipeline_create(
+    template_bnd: *const NmV2DrawBundle,
+    tess: Option<(native_metal_schema::NmRenderPipelineTessExtPayload, [NmResourceToken; 2])>,
+) -> *mut NmV2CachedRenderPipeline {
     if template_bnd.is_null() {
         return core::ptr::null_mut();
     }
@@ -9149,12 +9216,26 @@ pub extern "C" fn nm_v2_cached_render_pipeline_create(
     } else {
         None
     };
+    // The flag in ext2 and the payload behind it belong together; no draw-state object, no binning variant.
+    let tess_flag = ext2
+        .as_ref()
+        .is_some_and(|e| (e.ext2_flags & native_metal_schema::NM_EXT2_FLAG_TESSELLATION) != 0);
+    if tess_flag != tess.is_some() || (tess.is_some() && (binning_ext.is_some() || bnd.sds_va != 0)) {
+        return core::ptr::null_mut();
+    }
+    let tess_ext = tess.map(|(pl, bos)| {
+        for tok in bos {
+            ext2_bos.push(tok);
+        }
+        pl
+    });
     let prebuilt = Arc::new(metal_plan::PrebuiltRenderPipeline {
         pso,
         mrt_ext,
         linkage_ext,
         ext2,
         binning_ext,
+        tess_ext,
         ext2_bos: ext2_bos.as_slice().to_vec(),
         sds_va: bnd.sds_va,
         sds_dwords: bnd.sds_dwords,
@@ -10065,6 +10146,7 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                     stencil_back_write_mask: bnd.stencil_back_write_mask,
                     stencil_ref: bnd.stencil_front_ref,
                     stencil_back_ref: bnd.stencil_back_ref,
+                    depth_bounds: bnd.depth_bounds_enable.ne(&0).then_some((bnd.depth_bound_min, bnd.depth_bound_max)),
                 };
                 if p.set_depth_stencil_state(ds).is_err() {
                     return Err(NM_V2_ERR_PLAN);
@@ -11573,7 +11655,7 @@ fn batch_commit_impl(
                 max_segments: DESKTOP_MAX_SEGMENTS,
                 chip_id: d.chip_id,
                 flags: (if enable_ib2 { NM_PM4_EMIT_FLAG_GMEM_IB2 } else { 0 })
-                    | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES,
+                    | if backend_xnu_adreno::capture::enabled() { 0 } else { NM_PM4_EMIT_FLAG_NO_RELOC_TABLES },
                 lrz_scratch_va,
                 lrz_scratch_bytes,
                 reserved_lrz: 0,
@@ -12216,6 +12298,7 @@ fn batch_commit_impl(
         let fence = {
             let submit_res = if seg_res.segment_count == 0 {
                 // Empty batch: emit a minimal CP_NOP IB so fence ordering still advances cleanly.
+                if backend_xnu_adreno::capture::enabled() { backend_xnu_adreno::capture::begin(&[], &[]); }
                 let nop = [0x7010_0001u32, 0u32];
                 let r = g
                     .backend
@@ -12262,6 +12345,11 @@ fn batch_commit_impl(
                 let segs = unsafe {
                     core::slice::from_raw_parts(seg_res.segments, seg_res.segment_count as usize)
                 };
+                if backend_xnu_adreno::capture::enabled() {
+                    let relocs = if seg_res.reloc_count == 0 || seg_res.relocs.is_null() { &[][..] }
+                        else { unsafe { core::slice::from_raw_parts(seg_res.relocs, seg_res.reloc_count as usize) } };
+                    backend_xnu_adreno::capture::begin(segs, relocs);
+                }
                 let ib2_words = if seg_res.ib2_word_count == 0 {
                     &[]
                 } else {
@@ -12393,6 +12481,7 @@ fn batch_commit_impl(
                     || (skip_shaders && has_shaders)
                     || skip_batch_id == Some(next_id)
                     || (skip_huge_words > 0 && all_words.len() > skip_huge_words);
+                if use_nop && backend_xnu_adreno::capture::enabled() { backend_xnu_adreno::capture::begin(&[], &[]); }
                 let nop = [0x7010_0001u32, 0u32];
                 let submit_segs: Vec<IbSubmitSegment<'_>> = if use_nop {
                     if dump_commit && ((skip_compute && has_compute) || (skip_shaders && has_shaders)) {
@@ -12601,6 +12690,13 @@ fn batch_commit_impl(
                 }
                 g.linear_fb_adapt.pending = Some((fence.value, fb_adapt_captured.1));
             }
+        }
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+        if std::env::var_os("NM_PONG_SYNC").is_some() {
+            // Lifecycle/fence publication is complete. Keep the submit mutex
+            // until retirement but allow the completion worker into DeviceInner.
+            drop(g);
+            return nm_v2_wait_fence(dev, fence.value, 5_000_000_000);
         }
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         if let Some((entries, total_slots, b_start, b_end)) = prof_captured {
@@ -12928,7 +13024,25 @@ fn wait_spin_budget_ns() -> u64 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nm_v2_wait_fence(
+pub extern "C" fn nm_v2_wait_fence(dev: *mut NmV2Device, fence_value: u64, timeout_ns: u64) -> i32 {
+    let rc = wait_fence_inner(dev, fence_value, timeout_ns);
+    // A reset advances the hardware timeline past a failed job. Check the
+    // published failure slots even on the software-retired fast path.
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+    if rc == NM_V2_OK && !dev.is_null() && fence_value != 0 {
+        if let Some(ptr) = unsafe { &*dev }.status_page_ptr {
+            // Same lifetime and 64-byte layout as status_page_raw_ptr.
+            let page = ptr as *const backend_xnu_adreno::abi::NativeAdrenoSharedStatus;
+            let slots = unsafe { std::ptr::addr_of!((*page).reserved).cast::<std::sync::atomic::AtomicU32>() };
+            if (0..5).any(|i| unsafe { (*slots.add(i)).load(Ordering::Acquire) } as u64 == fence_value) {
+                return NM_V2_ERR_FAULT;
+            }
+        }
+    }
+    rc
+}
+
+fn wait_fence_inner(
     dev: *mut NmV2Device,
     fence_value: u64,
     timeout_ns: u64,
@@ -18287,6 +18401,10 @@ mod tests {
             stencil_front_ref: 0,
             stencil_back_ref: 0,
             _pad_ds: [0, 0],
+            depth_bounds_enable: 0,
+            depth_bound_min: 0.0,
+            depth_bound_max: 1.0,
+            _pad_bounds: 0,
             bindless: [
                 NmV2BindlessBundleSlot {
                     slot: 0,
@@ -20266,7 +20384,9 @@ mod tests {
     fn gles_line_loop_and_triangle_fan_emit() {
         assert_eq!(map_prim_type(5), Some(PrimitiveType::LineLoop));
         assert_eq!(map_prim_type(6), Some(PrimitiveType::TriangleFan));
-        assert_eq!(map_prim_type(7), None);
+        assert_eq!(map_prim_type(7), Some(PrimitiveType::PatchTriangle));
+        assert_eq!(map_prim_type(8), Some(PrimitiveType::PatchQuad));
+        assert_eq!(map_prim_type(9), None);
 
         let mut dev: *mut NmV2Device = core::ptr::null_mut();
         assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);

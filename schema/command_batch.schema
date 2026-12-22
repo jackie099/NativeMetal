@@ -337,7 +337,7 @@
       ]
     },
     "NmDepthStencilPayload": {
-      "size": 32,
+      "size": 48,
       "align": 4,
       "fields": [
         {"name": "depth_test_enable", "type": "u32", "offset": 0},
@@ -347,7 +347,11 @@
         {"name": "stencil_front_word", "type": "u32", "offset": 16},
         {"name": "stencil_back_word", "type": "u32", "offset": 20},
         {"name": "stencil_read_write_mask", "type": "u32", "offset": 24},
-        {"name": "stencil_ref", "type": "u32", "offset": 28}
+        {"name": "stencil_ref", "type": "u32", "offset": 28},
+        {"name": "depth_bounds_enable", "type": "u32", "offset": 32},
+        {"name": "depth_bound_min", "type": "u32", "offset": 36},
+        {"name": "depth_bound_max", "type": "u32", "offset": 40},
+        {"name": "reserved", "type": "u32", "offset": 44}
       ]
     },
     "NmFsPrefetchCmd": {

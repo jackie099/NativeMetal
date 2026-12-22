@@ -333,7 +333,8 @@ pub struct VertexBufferBindingSpec {
     pub buffer: NmResourceToken,
     pub offset: u64,
     pub stride: u32,
-    pub per_instance: bool,
+    /// 0: one element per vertex. N: a new element every N instances.
+    pub per_instance: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -358,6 +359,8 @@ pub struct DepthStencilState {
     pub stencil_back_write_mask: u8,
     pub stencil_ref: u8,
     pub stencil_back_ref: u8,
+    /// Fragments whose stored depth is outside are dropped.
+    pub depth_bounds: Option<(f32, f32)>,
 }
 
 impl Default for DepthStencilState {
@@ -375,6 +378,7 @@ impl Default for DepthStencilState {
             stencil_back_write_mask: 0xFF,
             stencil_ref: 0,
             stencil_back_ref: 0,
+            depth_bounds: None,
         }
     }
 }
@@ -396,6 +400,10 @@ impl DepthStencilState {
             stencil_back_word: self.stencil_back_word,
             stencil_read_write_mask: rm | (brm << 8) | (wm << 16) | (bwm << 24),
             stencil_ref: rf | (brf << 8),
+            depth_bounds_enable: u32::from(self.depth_bounds.is_some()),
+            depth_bound_min: self.depth_bounds.map_or(0, |b| b.0.to_bits()),
+            depth_bound_max: self.depth_bounds.map_or(0, |b| b.1.to_bits()),
+            reserved: 0,
         }
     }
 }

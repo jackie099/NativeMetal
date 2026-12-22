@@ -905,6 +905,10 @@ typedef struct NmV2DrawBundle {
     uint8_t stencil_front_ref;
     uint8_t stencil_back_ref;
     uint8_t _pad_ds[2];
+    uint32_t depth_bounds_enable;
+    float depth_bound_min;
+    float depth_bound_max;
+    uint32_t _pad_bounds;
     NmV2BindlessBundleSlot bindless[2];
     uint32_t vs_ubo_idx;
     uint32_t fs_ubo_idx;
@@ -985,6 +989,14 @@ typedef struct NmV2DrawBundle {
 } NmV2DrawBundle;
 
 NmV2CachedRenderPipeline *nm_v2_cached_render_pipeline_create(const NmV2DrawBundle *template_bnd);
+/* A tessellation pipeline: vs_* of the template is the patch function (the domain shader), tess the driver's own
+ * vertex and hull shaders in `shaders` and the memory in `tess_bo`. ext2 needs NM_EXT2_FLAG_TESSELLATION. */
+struct NmRenderPipelineTessExtPayload;
+struct NmResourceToken;
+NmV2CachedRenderPipeline *nm_v2_cached_render_pipeline_create_tess(const NmV2DrawBundle *template_bnd,
+                                                                   const struct NmRenderPipelineTessExtPayload *tess,
+                                                                   const struct NmResourceToken *shaders,
+                                                                   const struct NmResourceToken *tess_bo);
 void nm_v2_cached_render_pipeline_destroy(NmV2CachedRenderPipeline *pso);
 
 int32_t nm_v2_batch_patch_shader_ubos(NmV2CommandBatch *batch,

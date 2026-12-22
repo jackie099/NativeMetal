@@ -15,6 +15,7 @@
 #include "native_metal/fence_contract.h"
 #include "native_metal/resource_contract.h"
 #include "pm4_a740/gmem_a740.h"
+#include "pm4_a740/profile.hpp"
 #include "pm4_a740/mesa_a740_regs.hpp"
 #include "pm4_a740/pm4_a740_cabi.h"
 
@@ -207,6 +208,7 @@ private:
 };
 
 struct SegmentedBatch {
+    uint32_t chip_id = NM_ADRENO740_CHIP_ID;
     std::vector<uint32_t> words;
     std::vector<NmIbSegmentDesc> segments;
     std::vector<NmResourceToken> bo_refs;
@@ -722,11 +724,13 @@ private:
     }
     [[nodiscard]] uint32_t ib1_preamble_dwords() const {
         if (present_only_) return 15;
+        if (profile(chip_id()).startup_cs) return 464u; // includes aligned shader
         return is_a750() ? kIb1PreambleDwordsA750 : kIb1PreambleDwordsA740;
     }
     NmEmitStatus ensure_budget_slow(uint32_t worst_case_dwords, uint32_t new_bo_refs,
                                     uint32_t new_relocs, uint32_t segment_kind_flag,
                                     uint32_t extra_ib2_dwords);
+    NmEmitStatus emit_a725_startup();
     NmEmitStatus open_segment(bool is_continuation);
     NmEmitStatus close_current_segment(bool emit_post_barrier, bool is_final_segment = false);
     NM_PM4_NOINLINE void grow_words_slow(size_t needed) {
@@ -965,6 +969,14 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
                                         const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
                                         const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
                                         const NmRenderPipelineExt2Payload *ext2 = nullptr);
+// Extra state of a tessellation pipeline, right after emit_render_pipeline_state().
+NmEmitStatus emit_render_pipeline_tess_state(IbWriter &writer, const NmRenderPipelinePayload &pl,
+                                             const NmRenderPipelineLinkageExtPayload &link,
+                                             const NmRenderPipelineExt2Payload &ext2,
+                                             const NmRenderPipelineTessExtPayload &tess);
+// `stage` of emit_graphics_constants*() and emit_shader_ubo_state(): 0 vertex, 4 fragment, 5 compute,
+// and this one for the patch function of a tessellation pipeline.
+constexpr uint32_t NM_STAGE_DOMAIN = 2u;
 // Split pipeline emission for A740 CP_SET_DRAW_STATE (`nm04a`):
 // - `emit_render_pipeline_state_immutable`: precompilable static PSO registers (100% disjoint from
 //   all dynamic/bindless/VFD0/depth-bias/prefetch/const-load inline writers).
@@ -1010,7 +1022,7 @@ NmEmitStatus emit_vertex_input_buffers_only(IbWriter &writer, const NmVertexInpu
 NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayload &pl);
 NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slope_scale,
                                    float clamp, uint32_t depth_clip_clamp, uint32_t flags,
-                                   uint32_t fallback_cull_mode, bool fallback_front_cw);
+                                   uint32_t fallback_cull_mode, bool fallback_front_cw, uint32_t samples = 1u);
 NmEmitStatus emit_blend_color_state(IbWriter &writer, float r, float g, float b, float a);
 NmEmitStatus emit_metal_default_dynamic_state(IbWriter &writer, uint32_t render_w, uint32_t render_h,
                                               uint32_t reset_mask = NM_DYN_RESET_ALL);

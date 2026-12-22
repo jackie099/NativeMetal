@@ -55,6 +55,7 @@ use native_metal_schema::{
     ImageLayout, IndexType, LoadAction, NmBufferTextureCopyPayload, NmCommandRecord,
     NmFenceDependency, NmFenceToken, NmFsPrefetchPayload, NmMipmapGenPayload, NmRelocEntry,
     NmRenderPassAttachmentDesc, NmRenderPassBeginPayload, NmRenderPipelineBinningExtPayload,
+    NmRenderPipelineTessExtPayload,
     NmRenderPipelineExt2Payload, NmRenderPipelineLinkageExtPayload, NmRenderPipelineMrtExtPayload,
     NmResourceDescriptor,
     NmResourceToken, NmVertexAttributeDesc, NmVertexBufferBinding, NmVertexInputPayload,
@@ -206,6 +207,8 @@ pub struct PrebuiltRenderPipeline {
     pub linkage_ext: Option<NmRenderPipelineLinkageExtPayload>,
     pub ext2: Option<NmRenderPipelineExt2Payload>,
     pub binning_ext: Option<NmRenderPipelineBinningExtPayload>,
+    /// Tessellation half (`ext2_flags` then has `NM_EXT2_FLAG_TESSELLATION`); excludes `binning_ext`.
+    pub tess_ext: Option<NmRenderPipelineTessExtPayload>,
     pub ext2_bos: Vec<NmResourceToken>,
     pub sds_va: u64,
     pub sds_dwords: u32,
@@ -6398,6 +6401,7 @@ impl CommandPlan {
                         sds_dwords,
                         bin_sds_dwords,
                         sds_bo,
+                        tess_ext,
                     ) = match &arenas.render_pipelines[pipeline as usize] {
                         PlannedRenderPipelineEntry::Inline(idx) => {
                             let rp = &arenas.inline_render_pipelines[*idx as usize];
@@ -6414,6 +6418,7 @@ impl CommandPlan {
                                 rp.sds_dwords,
                                 rp.bin_sds_dwords,
                                 rp.sds_bo,
+                                None,
                             )
                         }
                         PlannedRenderPipelineEntry::Cached {
@@ -6434,6 +6439,7 @@ impl CommandPlan {
                             prebuilt.sds_dwords,
                             prebuilt.bin_sds_dwords,
                             prebuilt.sds_bo,
+                            prebuilt.tess_ext.as_ref(),
                         ),
                     };
                     let vs_idx = ensure_res(pso.vs_shader, &mut resources, res_index_by_id)?;
@@ -6576,6 +6582,15 @@ impl CommandPlan {
                         };
                         payload.extend_from_slice(bin_raw);
                         pay_len += bin_raw.len() as u32;
+                    } else if let (Some(tess_pl), Some(_)) = (tess_ext, ext2) {
+                        let tess_raw = unsafe {
+                            core::slice::from_raw_parts(
+                                (tess_pl as *const NmRenderPipelineTessExtPayload).cast::<u8>(),
+                                core::mem::size_of::<NmRenderPipelineTessExtPayload>(),
+                            )
+                        };
+                        payload.extend_from_slice(tess_raw);
+                        pay_len += tess_raw.len() as u32;
                     }
                     let cmd_idx = commands.len() as u32;
                     commands.push(NmCommandRecord {
@@ -6735,7 +6750,7 @@ impl CommandPlan {
                             va,
                             size_bytes: clamped_sz,
                             stride: b.stride,
-                            step_function: u32::from(b.per_instance),
+                            step_function: b.per_instance,
                         };
                         vb_relocs.push((ridx, b.offset, va));
                     }
@@ -10663,22 +10678,24 @@ fn estimate_fused_gmem_ib_budget(
     let mut account_op = |op: &PlannedOp, in_first_span: bool| {
         match op {
             PlannedOp::BindRenderPipeline { pipeline } => {
-                let (vs_id, fs_id, ext2_bos) = match &arenas.render_pipelines[*pipeline as usize] {
+                let (vs_id, fs_id, ext2_bos, tess_words) = match &arenas.render_pipelines[*pipeline as usize] {
                     PlannedRenderPipelineEntry::Inline(idx) => {
                         let rp = &arenas.inline_render_pipelines[*idx as usize];
                         (
                             rp.pso.vs_shader.id,
                             rp.pso.fs_shader.id,
                             rp.ext2_bos.of(&arenas.tokens),
+                            0,
                         )
                     }
                     PlannedRenderPipelineEntry::Cached { prebuilt, .. } => (
                         prebuilt.pso.vs_shader.id,
                         prebuilt.pso.fs_shader.id,
                         prebuilt.ext2_bos.as_slice(),
+                        if prebuilt.tess_ext.is_some() { 320 } else { 0 },
                     ),
                 };
-                body_words = body_words.saturating_add(380);
+                body_words = body_words.saturating_add(380 + tess_words);
                 bos.insert(vs_id);
                 bos.insert(fs_id);
                 relocs = relocs.saturating_add(2);
@@ -12235,7 +12252,7 @@ mod plan_arena_tests {
     /// only through the slice / iterator entry points.
     fn record(plan: &mut CommandPlan, t: &Toks, draws: u32) {
         let pso = pso(t);
-        let vb = [VertexBufferBindingSpec { buffer: t.vb, offset: 0, stride: 16, per_instance: false }];
+        let vb = [VertexBufferBindingSpec { buffer: t.vb, offset: 0, stride: 16, per_instance: 0 }];
         let attrs = [
             VertexAttributeSpec { buffer_index: 0, offset: 0, format: VertexFormat::Float2, dst_regid: 0 },
             VertexAttributeSpec { buffer_index: 0, offset: 8, format: VertexFormat::Float2, dst_regid: 4 },
@@ -12352,7 +12369,7 @@ mod plan_arena_tests {
             .unwrap();
         let ops_before = plan.ops.len();
         let mark = plan.arenas.mark();
-        let vb = [VertexBufferBindingSpec { buffer: t.vb, offset: 0, stride: 16, per_instance: false }];
+        let vb = [VertexBufferBindingSpec { buffer: t.vb, offset: 0, stride: 16, per_instance: 0 }];
         let res: Result<(), PlanError> = plan.run_transactional(|p| {
             p.bind_render_pipeline_sds_slice(pso(&t), None, None, None, &[], 0, 0, 0, None)?;
             p.set_vertex_buffers_slice(&vb, &[], &[])?;

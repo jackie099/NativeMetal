@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#include "compile_net.hpp"
 #include "air_to_nir_internal.hpp"
+#include "nir_format_convert.h"
 
 #include <algorithm>
 #include <cmath>
@@ -39,6 +41,7 @@ enum class PtrKind : uint8_t {
     PredicatedOff,
     GlobalAddr, // 64-bit GPU virtual address or Tier-2 bindless gpuResourceID loaded from memory
     BufferArray, // Metal array<device T*, N> / array_ref<T> [[buffer(loc)]] spanning loc..loc+N-1
+    Interpolant, // interpolant<T, P> fragment input: metal_index = its varying slot, read by air.interpolate_*
 };
 
 static const char *ptr_kind_name(PtrKind k) {
@@ -61,6 +64,7 @@ static const char *ptr_kind_name(PtrKind k) {
         case PtrKind::PredicatedOff: return "PredicatedOff";
         case PtrKind::GlobalAddr: return "GlobalAddr";
         case PtrKind::BufferArray: return "BufferArray";
+        case PtrKind::Interpolant: return "Interpolant";
     }
     return "Unknown";
 }
@@ -493,6 +497,8 @@ public:
         : compiler_(compiler), cur_mod_(&mod), entry_(entry), opts_(opts),
           cur_func_constants_(&opts.func_constants) {}
 
+    uint32_t argbuf_writes() const { return argbuf_writes_; }
+
     NirBuildOutput run() {
         NirBuildOutput out;
         if (!opts_.standalone_stitch_symbol.empty()) {
@@ -508,6 +514,7 @@ public:
         mesa_shader_stage stage = MESA_SHADER_COMPUTE;
         if (entry_.stage == AirStage::Vertex) stage = MESA_SHADER_VERTEX;
         else if (entry_.stage == AirStage::Fragment) stage = MESA_SHADER_FRAGMENT;
+        if (is_patch()) stage = MESA_SHADER_TESS_EVAL;
 
         b_ = nir_builder_init_simple_shader(stage, ir3_get_compiler_options(compiler_),
                                             "%s", entry_.func_name.c_str());
@@ -516,6 +523,10 @@ public:
         b_.shader->info.num_ubos = 0;
         b_.shader->info.num_ssbos = 0;
         b_.shader->info.shared_size = 0;
+        if (is_patch()) {
+            b_.shader->info.tess._primitive_mode = entry_.patch_type == 2u ? TESS_PRIMITIVE_QUADS : TESS_PRIMITIVE_TRIANGLES;
+            b_.shader->info.tess.tcs_vertices_out = 1;
+        }
 
         if (stage == MESA_SHADER_COMPUTE) {
             const bool has_fixed_ls =
@@ -651,6 +662,7 @@ public:
         in_static_init_ = false;
 
         scan_entry_uses_sgm(*entry_fn);
+        meta_.group_blind = !func_uses_sgm_ && entry_ignores_groups(*entry_fn);
         if (func_uses_sgm_) {
             meta_.uses_subgroups = true;
             meta_.uses_simdgroup_matrix = true;
@@ -684,6 +696,12 @@ public:
             return out;
         }
 
+        if (is_patch()) {
+            // The driver always has to build the table: the control shader (tess_stages.cpp) reads the draw's tessellation state behind it.
+            uses_buffer_va_table_ = true;
+            meta_.uses_bindless = true;
+            record_stage_in_buffers();
+        }
         if (uses_buffer_va_table_) {
             NmAirBinding vb{};
             vb.kind = NM_AIR_BIND_BUFFER_CONSTANT;
@@ -695,7 +713,7 @@ public:
             // The imageblock dispatch metadata follows the buffer addresses
             // and dynamic threadgroup offsets. Non-imageblock kernels keep
             // the original 384-byte constant layout.
-            vb.buffer_size = imageblock_stride_ ? 400u : 384u;
+            vb.buffer_size = is_patch() ? NM_AIR_TESS_TABLE_BYTES : stage_in_buffers_ ? 544u : imageblock_stride_ ? 400u : 384u;
             vb.type_size = imageblock_stride_;
             std::snprintf(vb.name, sizeof(vb.name), "%s", "__nm_buf_va_table");
             meta_.bindings.push_back(vb);
@@ -884,6 +902,9 @@ private:
         return sOff;
     }
 
+    // Bit 31 of the buffer mask (no Metal buffer has this index): the GPU writes the argument buffers, so load their entries.
+    bool live_arguments() const { return (opts_.global_addr_buffer_mask & (1u << 31u)) != 0u; }
+
     static bool disable_argbuf_tex_promote() {
         static const bool sOff = []() {
             const char *e = std::getenv("NM_AIR_DISABLE_ARGBUF_TEX_PROMOTE");
@@ -993,7 +1014,7 @@ private:
             return false;
         }
         if (entry_.stage == AirStage::Vertex) {
-            return true;
+            return !is_patch();
         }
         if (entry_.stage == AirStage::Fragment) {
             return opts_.fs_desc_set_1;
@@ -1118,7 +1139,7 @@ private:
         // Enable across all stages (VS, Binning VS, FS, CS). Normal VS and Binning VS run the exact
         // same lower_air_to_nir pass over identical AIR, so they assign identical descriptor slots 200..231!
         if (in_static_init_ || !opts_.bindless || !opts_.tier2_argbuf ||
-            disable_argbuf_tp_promote()) {
+            disable_argbuf_tp_promote() || live_arguments()) {
             return false;
         }
         if (entry_.stage == AirStage::Fragment && !opts_.fs_desc_set_1) {
@@ -1676,7 +1697,7 @@ private:
                 // unlocking preamble TP descriptor prefetch + hardware FS initial texture prefetch!
                 if (!lt.is_opaque_ptr && lt.elem_type < cur_mod_->types.size() &&
                     cur_mod_->types[lt.elem_type].kind == TypeKind::Opaque) {
-                    if (!disable_argbuf_tex_promote()) {
+                    if (!disable_argbuf_tex_promote() && !live_arguments()) {
                         const std::string &oname = cur_mod_->types[lt.elem_type].name;
                         const bool is_tex_type =
                             (oname.find("texture") != std::string::npos || oname.find("depth") != std::string::npos) &&
@@ -2791,8 +2812,18 @@ private:
         return et.kind == TypeKind::Opaque && contains(et.name, "simdgroup_event");
     }
 
+    // A SIMD group has 32 threads on every Apple GPU, a wave has 64 or 128 here. Kernels that can tell the difference see each wave as
+    // two or four SIMD groups of 32 and report threadExecutionWidth 32. Other kernels keep the wave width: threadgroups of 32 threads
+    // are two to four times slower than full waves.
     void scan_entry_uses_sgm(const AirFunction &entry_fn) {
-        if (!cur_mod_) return;
+        if (!cur_mod_ || entry_.stage != AirStage::Compute) return;
+        for (const AirArgMeta &arg : entry_.inputs) {
+            if (arg.kind == AirArgKind::ThreadIndexInSimdgroup || arg.kind == AirArgKind::SimdgroupIndexInThreadgroup ||
+                arg.kind == AirArgKind::ThreadsPerSimdgroup || arg.kind == AirArgKind::SimdgroupsPerThreadgroup) {
+                func_uses_sgm_ = true;
+                return;
+            }
+        }
         std::vector<const AirFunction *> work{&entry_fn};
         std::unordered_set<const AirFunction *> vis{&entry_fn};
         while (!work.empty()) {
@@ -2804,7 +2835,9 @@ private:
                     const AirFunction *callee = cur_mod_->lookup_function(ins.callee_val_id);
                     if (!callee) continue;
                     if (starts_with(callee->name, "air.simdgroup_matrix_") ||
-                        starts_with(callee->name, "air.simdgroup_async_copy_")) {
+                        starts_with(callee->name, "air.simdgroup_async_copy_") || is_agx2_matmad(callee->name) ||
+                        starts_with(callee->name, "air.get_simdgroup_size") ||
+                        (starts_with(callee->name, "air.simd_") && callee->name != "air.simd_is_helper_thread")) {
                         func_uses_sgm_ = true;
                         return;
                     }
@@ -2814,6 +2847,53 @@ private:
                 }
             }
         }
+    }
+
+    // True if a kernel cannot tell how its threads are divided into threadgroups, so that the driver may use larger groups that fill a
+    // wave. Anything unknown counts as a dependence on the group.
+    bool entry_ignores_groups(const AirFunction &entry_fn) const {
+        if (!cur_mod_ || entry_.stage != AirStage::Compute) return false;
+        for (const AirArgMeta &arg : entry_.inputs) {
+            switch (arg.kind) {
+            case AirArgKind::Buffer:
+            case AirArgKind::ArgumentBuffer:
+                if (arg.address_space == 3u) return false;
+                break;
+            case AirArgKind::Texture:
+            case AirArgKind::Sampler:
+            case AirArgKind::ThreadPosInGrid:
+            case AirArgKind::GridSize:
+            case AirArgKind::VertexInput: // stage-in, by position in the grid
+                break;
+            default:
+                return false;
+            }
+        }
+        for (const AirGlobalVar &g : cur_mod_->globals) {
+            if (g.addr_space == 3u) return false;
+        }
+        std::vector<const AirFunction *> work{&entry_fn};
+        std::unordered_set<const AirFunction *> vis{&entry_fn};
+        while (!work.empty()) {
+            const AirFunction *fn = work.back();
+            work.pop_back();
+            for (const auto &bb : fn->blocks) {
+                for (const auto &ins : bb.insts) {
+                    if (ins.kind != InstKind::Call) continue;
+                    const AirFunction *callee = cur_mod_->lookup_function(ins.callee_val_id);
+                    if (!callee) return false;
+                    if (!callee->is_declaration) {
+                        if (vis.insert(callee).second) work.push_back(callee);
+                        continue;
+                    }
+                    if (!starts_with(callee->name, "air.") && !starts_with(callee->name, "llvm.")) return false;
+                    for (const char *w : {"barrier", "simd", "quad", "group", ".wg", ".local", "dfd", "fwidth", "imageblock"}) {
+                        if (contains(callee->name, w)) return false;
+                    }
+                }
+            }
+        }
+        return true;
     }
 
     uint32_t find_int_tid(uint32_t bits) const {
@@ -2835,6 +2915,49 @@ private:
             p.byte_offset = p.byte_offset ? nir_iadd(&b_, p.byte_offset, d32) : d32;
         }
         return p;
+    }
+
+    // True if a wave cannot hold more than one 32-lane SIMD group, because the threadgroup is that small.
+    bool one_simdgroup_per_wave() const {
+        const auto &info = b_.shader->info;
+        if (info.workgroup_size_variable || !info.workgroup_size[0]) return false;
+        return static_cast<uint32_t>(info.workgroup_size[0]) * std::max<uint32_t>(info.workgroup_size[1], 1u) *
+                   std::max<uint32_t>(info.workgroup_size[2], 1u) <= 32u;
+    }
+
+    // Runs fn once for each 32-lane SIMD group of the wave, with only the lanes of this group active.
+    nir_def *in_each_simdgroup(uint32_t nc, uint32_t bits, const std::function<nir_def *()> &fn) {
+        if (!func_uses_sgm_ || one_simdgroup_per_wave()) return fn();
+        nir_variable *val[16];
+        for (uint32_t c = 0; c < nc; ++c) val[c] = create_temp_var(glsl_uintN_t_type(bits), "sg_val");
+        nir_def *lane = nir_load_subgroup_invocation(&b_);
+        nir_variable *end_var = create_temp_var(glsl_uint_type(), "sg_end");
+        nir_store_var(&b_, end_var, nir_imm_int(&b_, 32), 1u);
+        nir_loop *loop = nir_push_loop(&b_);
+        nir_def *end = nir_load_var(&b_, end_var);
+        nir_if *mine = nir_push_if(&b_, nir_ult(&b_, lane, end));
+        nir_def *r = fn();
+        for (uint32_t c = 0; c < nc; ++c) nir_store_var(&b_, val[c], nir_channel(&b_, r, c), 1u);
+        nir_jump(&b_, nir_jump_break);
+        nir_pop_if(&b_, mine);
+        nir_store_var(&b_, end_var, nir_iadd_imm(&b_, end, 32), 1u);
+        nir_pop_loop(&b_, loop);
+        nir_def *out[16];
+        for (uint32_t c = 0; c < nc; ++c) out[c] = nir_load_var(&b_, val[c]);
+        return nc == 1u ? out[0] : nir_vec(&b_, out, nc);
+    }
+
+    // One bit for each lane of this thread's 32-lane SIMD group: set if the lane is active and cond is true there.
+    nir_def *simdgroup_ballot(nir_def *cond) {
+        nir_def *words = _nir_build_ballot(&b_, 4, 32, cond);
+        if (one_simdgroup_per_wave()) return nir_channel(&b_, words, 0);
+        return nir_vector_extract(&b_, words, nir_ushr_imm(&b_, nir_load_subgroup_invocation(&b_), 5));
+    }
+
+    // The matrix instructions of Apple's GPU, called by name: d = a * b + c, two elements of each matrix per thread. 8x8 has the lanes of
+    // simdgroup_matrix below. 4x4 are four products at once, 8 threads each: row = b2 b1, column pair = b0 (measured: notes/airsweep/work/agx).
+    static bool is_agx2_matmad(const std::string &n) {
+        return starts_with(n, "llvm.agx2.f32matmad") || starts_with(n, "llvm.agx2.f16matmad");
     }
 
     // Apple AGX / M1-verified 8x8 simdgroup_matrix lane mapping inside a 32-lane virtual simdgroup:
@@ -3142,6 +3265,119 @@ private:
             return make_bindless_handle_dynamic(stage_desc_set(), nir_iadd_imm(&b_, clamped_lod, 232));
         }
         return make_tex_bindless_handle(p);
+    }
+
+    // The bindless slot of a sampler that the shader itself describes (Metal's constexpr sampler, two words). Same words, same slot.
+    PointerRef inline_sampler_ref(uint64_t raw0, uint64_t raw1, const std::string &name, uint32_t tid) {
+        const std::pair<uint64_t, uint64_t> raw_key{raw0, raw1};
+        uint32_t slot = 0;
+        uint32_t stage_idx = 0;
+        if (auto rkit = inline_sampler_slot_by_raw_.find(raw_key); rkit != inline_sampler_slot_by_raw_.end()) {
+            slot = rkit->second;
+        } else {
+            stage_idx = static_cast<uint32_t>(meta_.inline_samplers.size());
+            if (stage_idx >= 16u) {
+                fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                     "shader exceeds 16 distinct inline constexpr sampler slots (176..191)");
+                return PointerRef{};
+            }
+            slot = 176u + stage_idx;
+            if (compact_slots_enabled_) {
+                const uint32_t cs = alloc_compact_cat5_slot(2);
+                if (cs != UINT32_MAX) slot = cs;
+            }
+            mark_compact_slot_used(slot);
+            inline_sampler_slot_by_raw_[raw_key] = slot;
+
+            NmAirInlineSamplerInfo si{};
+            si.desc_slot = slot;
+            si.desc_set = stage_desc_set();
+            si.address_s = static_cast<uint32_t>(raw0 & 0x7u);
+            si.address_t = static_cast<uint32_t>((raw0 >> 3) & 0x7u);
+            si.address_r = static_cast<uint32_t>((raw0 >> 6) & 0x7u);
+            si.mag_filter = static_cast<uint32_t>((raw0 >> 9) & 0x3u);
+            si.min_filter = static_cast<uint32_t>((raw0 >> 11) & 0x3u);
+            si.mip_filter = static_cast<uint32_t>((raw0 >> 13) & 0x3u);
+            si.unnormalized_coords = static_cast<uint32_t>((raw0 >> 15) & 0x1u);
+            si.compare_func = static_cast<uint32_t>((raw0 >> 16) & 0xFu);
+            si.max_anisotropy = static_cast<uint32_t>(((raw0 >> 20) & 0xFu) + 1u);
+            si.lod_min = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 24) & 0xFFFFu));
+            si.lod_max = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 40) & 0xFFFFu));
+            si.border_color = static_cast<uint32_t>((raw0 >> 56) & 0x3u);
+            si.raw_state[0] = raw0;
+            si.raw_state[1] = raw1;
+            std::snprintf(si.global_name, sizeof(si.global_name), "%s", name.c_str());
+            meta_.inline_samplers.push_back(si);
+
+            AirArgMeta fake_arg{};
+            fake_arg.location_index = stage_idx;
+            fake_arg.address_space = 2;
+            fake_arg.arg_name = name;
+            record_binding(NM_AIR_BIND_INLINE_SAMPLER, fake_arg, slot);
+        }
+
+        PointerRef pr;
+        pr.kind = PtrKind::InlineSampler;
+        pr.metal_index = stage_idx;
+        pr.desc_slot = slot;
+        pr.pointee_tid = tid;
+        pr.byte_offset = nir_imm_int(&b_, 0);
+        return pr;
+    }
+
+    // texturecube.read(coord, face, level). Adreno cannot fetch a texel by number from a cube descriptor, the result is always 0
+    // (Vulkan has no such operation). So sample the centre of the texel with a nearest sampler of our own.
+    nir_def *read_cube_texel(const PointerRef &tex_ptr, const std::string &name, nir_def *coord, nir_def *face, nir_def *cube,
+                             nir_def *lod, nir_alu_type type, uint32_t bits) {
+        if (!opts_.bindless) {
+            fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " without bindless textures");
+            return nullptr;
+        }
+        if (tex_ptr.access & NM_AIR_ACCESS_WRITE) {   // read_write: through the image, like the writes; a fence() works then too
+            struct _nir_bindless_image_load_indices li{};
+            li.image_dim = GLSL_SAMPLER_DIM_CUBE;
+            li.image_array = cube != nullptr;
+            li.format = PIPE_FORMAT_NONE;
+            li.access = ACCESS_COHERENT;
+            li.dest_type = type;
+            nir_def *h = make_tex_mip_write_bindless_handle(tex_ptr, lod);
+            if (!h) return nullptr;
+            nir_def *at = nir_vec4(&b_, nir_channel(&b_, coord, 0), nir_channel(&b_, coord, 1),
+                                   cube ? nir_iadd(&b_, face, nir_imul_imm(&b_, cube, 6)) : face, nir_imm_int(&b_, 0));
+            return _nir_build_bindless_image_load(&b_, 4, bits, h, at, nir_imm_int(&b_, 0), nir_imm_int(&b_, 0), li);
+        }
+        auto fetch = [&](nir_texop op, nir_alu_type t, unsigned comps, unsigned size, std::initializer_list<nir_tex_src> srcs) {
+            nir_tex_instr *tex = nir_tex_instr_create(b_.shader, static_cast<unsigned>(srcs.size()));
+            tex->op = op;
+            tex->sampler_dim = GLSL_SAMPLER_DIM_CUBE;
+            tex->is_array = cube != nullptr;
+            tex->coord_components = op == nir_texop_txl ? (cube ? 4 : 3) : 0;
+            tex->dest_type = t;
+            unsigned n = 0;
+            for (const nir_tex_src &src : srcs) tex->src[n++] = src;
+            nir_def_init(&tex->instr, &tex->def, comps ? comps : nir_tex_instr_dest_size(tex), size);
+            nir_builder_instr_insert(&b_, &tex->instr);
+            return &tex->def;
+        };
+        nir_def *th = make_tex_bindless_handle(tex_ptr);
+        nir_def *width = nir_channel(&b_, fetch(nir_texop_txs, nir_type_uint32, 0, 32,
+            {nir_tex_src_for_ssa(nir_tex_src_texture_handle, th), nir_tex_src_for_ssa(nir_tex_src_lod, lod)}), 0);
+        // the centre of the texel, -1 to 1 on the face
+        nir_def *st = nir_fadd_imm(&b_, nir_fdiv(&b_, nir_u2f32(&b_, nir_iadd_imm(&b_, nir_ishl_imm(&b_, resize_vec(coord, 2), 1), 1)),
+                                                 nir_u2f32(&b_, width)), -1.0);
+        nir_def *u = nir_channel(&b_, st, 0), *v = nir_channel(&b_, st, 1), *nu = nir_fneg(&b_, u), *nv = nir_fneg(&b_, v);
+        nir_def *one = nir_imm_float(&b_, 1.0f), *minus = nir_imm_float(&b_, -1.0f);
+        nir_def *face_dir[6] = {nir_vec3(&b_, one, nv, nu), nir_vec3(&b_, minus, nv, u), nir_vec3(&b_, u, one, v),
+                                nir_vec3(&b_, u, minus, nv), nir_vec3(&b_, u, nv, one), nir_vec3(&b_, nu, nv, minus)};
+        nir_def *dir = face_dir[5];
+        for (int f = 4; f >= 0; --f) dir = nir_bcsel(&b_, nir_ieq_imm(&b_, face, f), face_dir[f], dir);
+        if (cube) dir = nir_vec4(&b_, nir_channel(&b_, dir, 0), nir_channel(&b_, dir, 1), nir_channel(&b_, dir, 2), nir_u2f32(&b_, cube));
+        // constexpr sampler(filter::nearest, mip_filter::nearest, address::clamp_to_edge)
+        const PointerRef smp = inline_sampler_ref(0x007bff0000082049ull, 0, "__nm_cube_read", tex_ptr.pointee_tid);
+        if (smp.kind == PtrKind::Invalid) return nullptr;
+        return fetch(nir_texop_txl, type, 0, bits,
+            {nir_tex_src_for_ssa(nir_tex_src_texture_handle, th), nir_tex_src_for_ssa(nir_tex_src_sampler_handle, make_sampler_bindless_handle(smp)),
+             nir_tex_src_for_ssa(nir_tex_src_coord, dir), nir_tex_src_for_ssa(nir_tex_src_lod, nir_u2f32(&b_, lod))});
     }
 
     nir_def *make_sampler_bindless_handle(const PointerRef &p) {
@@ -3595,6 +3831,15 @@ private:
                 av.ptr.argbuf_fields = std::make_shared<std::vector<AirArgBufField>>(arg.argbuf_fields);
                 av.ptr.argbuf_name = arg.arg_name;
                 av.ptr.byte_offset = nir_imm_int(&b_, 0);
+                if (opts_.bindless && arg.location_index < 31u && ((opts_.argbuf_addr_mask >> arg.location_index) & 1u) != 0u) {
+                    nir_def *va = materialize_buffer_va(av.ptr);
+                    if (!va) return false;
+                    av.ptr.kind = PtrKind::GlobalAddr;
+                    av.ptr.global_va = va;
+                    mark_compact_slot_used(arg.location_index);
+                    record_binding(NM_AIR_BIND_ARGUMENT_BUFFER, arg, arg.location_index);
+                    break;
+                }
                 const uint32_t direct_ubo_idx =
                     (opts_.tier2_argbuf && arg.buffer_size <= 524272u) ? alloc_direct_st6_ubo_idx() : UINT32_MAX;
                 if (direct_ubo_idx < NM_AIR_MAX_DIRECT_UBOS) {
@@ -3627,13 +3872,13 @@ private:
                 av.ssa = cast_sysval_to_type(nir_load_vertex_id(&b_), tid);
                 break;
             case AirArgKind::InstanceId:
-                av.ssa = cast_sysval_to_type(nir_load_instance_id(&b_), tid);
+                av.ssa = cast_sysval_to_type(is_patch() ? patch_word(1) : nir_load_instance_id(&b_), tid);
                 break;
             case AirArgKind::BaseVertex:
                 av.ssa = cast_sysval_to_type(nir_load_base_vertex(&b_), tid);
                 break;
             case AirArgKind::BaseInstance:
-                av.ssa = cast_sysval_to_type(nir_load_base_instance(&b_), tid);
+                av.ssa = cast_sysval_to_type(is_patch() ? patch_word(2) : nir_load_base_instance(&b_), tid);
                 break;
             case AirArgKind::AmplificationId:
                 if (entry_.stage == AirStage::Compute) {
@@ -3813,8 +4058,7 @@ private:
             case AirArgKind::ThreadsPerSimdgroup:
                 meta_.uses_subgroups = true;
                 av.ssa = cast_sysval_to_type(
-                    func_uses_sgm_ ? nir_imm_int(&b_, 32)
-                                   : nir_load_subgroup_size(&b_),
+                    func_uses_sgm_ ? nir_imm_int(&b_, 32) : nir_load_subgroup_size(&b_),
                     tid);
                 break;
             case AirArgKind::SimdgroupsPerThreadgroup:
@@ -3871,6 +4115,10 @@ private:
                 get_vec_info(tid, nc, bs, fp);
                 const uint32_t loc = arg.has_location_index ? arg.location_index : next_vert_attr;
                 next_vert_attr = std::max(next_vert_attr, loc + 1);
+                if (entry_.stage == AirStage::Compute) {
+                    if (!fetch_stage_in(loc, tid, av)) return false;
+                    break;
+                }
                 // On Adreno A6XX/A7XX, VFD_DEST_CNTL_INSTR has no HALF_PRECISION bit — VFD always
                 // unpacks vertex attributes into 32-bit full registers (rN.c). Always load 32-bit
                 // in NIR and narrow to the target AIR type afterwards (v8 / #403).
@@ -3902,6 +4150,29 @@ private:
                 if (!arg.arg_name.empty()) {
                     meta_.input_name_by_slot[VERT_ATTRIB_GENERIC0 + loc] = arg.arg_name;
                 }
+                break;
+            }
+            case AirArgKind::PatchId:
+                av.ssa = cast_sysval_to_type(patch_word(0), tid);
+                break;
+            case AirArgKind::PositionInPatch:
+                av.ssa = cast_sysval_to_type(nir_load_tess_coord(&b_), tid);
+                break;
+            case AirArgKind::PatchInput:
+                patch_word(0);
+                if (!fetch_stage_in(arg.location_index, tid, av)) return false;
+                break;
+            case AirArgKind::PatchControlPoints: // only passed on to the function that reads a control point (read_control_point)
+                patch_word(0);
+                control_points_ = arg;
+                av.is_ptr = true;
+                av.ptr.kind = PtrKind::PredicatedOff;
+                av.ptr.byte_offset = nir_imm_int(&b_, 0);
+                break;
+            case AirArgKind::BarycentricCoord: {   // weights of the triangle's three corners
+                nir_def *ij = barycentric_at(arg.interp == AirInterpMode::NoPerspective, arg.sample_interp ? 's' : arg.centroid_interp ? 'c' : 'p', nullptr);
+                nir_def *i = nir_channel(&b_, ij, 0), *j = nir_channel(&b_, ij, 1);
+                av.ssa = cast_sysval_to_type(nir_vec3(&b_, nir_fsub(&b_, nir_fsub_imm(&b_, 1.0, i), j), i, j), tid);
                 break;
             }
             case AirArgKind::FragmentInput: {
@@ -3936,6 +4207,13 @@ private:
                     (imode == INTERP_MODE_FLAT) ? 1u : ((imode == INTERP_MODE_NOPERSPECTIVE) ? 2u : 0u);
                 if (starts_with(arg.stage_io_tag, "user(") || starts_with(arg.stage_io_tag, "generated(")) {
                     meta_.input_name_by_slot[vslot] = arg.stage_io_tag;
+                }
+                if (tid < cur_mod_->types.size() && cur_mod_->types[tid].kind == TypeKind::Pointer) {
+                    av.is_ptr = true;
+                    av.ptr.kind = PtrKind::Interpolant;
+                    av.ptr.metal_index = loc;
+                    b_.shader->num_inputs = std::max(b_.shader->num_inputs, loc + 1);
+                    break;
                 }
                 if (imode == INTERP_MODE_FLAT) {
                     // On Adreno A6XX/A7XX, VPC always carries 32-bit values and flat.b cannot
@@ -4256,6 +4534,7 @@ private:
                 vals[ra.vid] = std::move(av);
             }
         }
+        record_stage_in_buffers();
         return true;
     }
 
@@ -4479,59 +4758,8 @@ private:
                     raw1 = static_cast<uint64_t>(words[2]) | (static_cast<uint64_t>(words[3]) << 32);
                 }
             }
-            const std::pair<uint64_t, uint64_t> raw_key{raw0, raw1};
-            uint32_t slot = 0;
-            uint32_t stage_idx = 0;
-            if (auto rkit = inline_sampler_slot_by_raw_.find(raw_key); rkit != inline_sampler_slot_by_raw_.end()) {
-                slot = rkit->second;
-            } else {
-                stage_idx = static_cast<uint32_t>(meta_.inline_samplers.size());
-                if (stage_idx >= 16u) {
-                    fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                         "shader exceeds 16 distinct inline constexpr sampler slots (176..191)");
-                    return PointerRef{};
-                }
-                slot = 176u + stage_idx;
-                if (compact_slots_enabled_) {
-                    const uint32_t cs = alloc_compact_cat5_slot(2);
-                    if (cs != UINT32_MAX) slot = cs;
-                }
-                mark_compact_slot_used(slot);
-                inline_sampler_slot_by_raw_[raw_key] = slot;
-
-                NmAirInlineSamplerInfo si{};
-                si.desc_slot = slot;
-                si.desc_set = stage_desc_set();
-                si.address_s = static_cast<uint32_t>(raw0 & 0x7u);
-                si.address_t = static_cast<uint32_t>((raw0 >> 3) & 0x7u);
-                si.address_r = static_cast<uint32_t>((raw0 >> 6) & 0x7u);
-                si.mag_filter = static_cast<uint32_t>((raw0 >> 9) & 0x3u);
-                si.min_filter = static_cast<uint32_t>((raw0 >> 11) & 0x3u);
-                si.mip_filter = static_cast<uint32_t>((raw0 >> 13) & 0x3u);
-                si.unnormalized_coords = static_cast<uint32_t>((raw0 >> 15) & 0x1u);
-                si.compare_func = static_cast<uint32_t>((raw0 >> 16) & 0xFu);
-                si.max_anisotropy = static_cast<uint32_t>(((raw0 >> 20) & 0xFu) + 1u);
-                si.lod_min = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 24) & 0xFFFFu));
-                si.lod_max = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 40) & 0xFFFFu));
-                si.border_color = static_cast<uint32_t>((raw0 >> 56) & 0x3u);
-                si.raw_state[0] = raw0;
-                si.raw_state[1] = raw1;
-                std::snprintf(si.global_name, sizeof(si.global_name), "%s", gv.name.c_str());
-                meta_.inline_samplers.push_back(si);
-
-                AirArgMeta fake_arg{};
-                fake_arg.location_index = stage_idx;
-                fake_arg.address_space = 2;
-                fake_arg.arg_name = gv.name;
-                record_binding(NM_AIR_BIND_INLINE_SAMPLER, fake_arg, slot);
-            }
-
-            PointerRef pr;
-            pr.kind = PtrKind::InlineSampler;
-            pr.metal_index = stage_idx;
-            pr.desc_slot = slot;
-            pr.pointee_tid = gv.value_type_id;
-            pr.byte_offset = nir_imm_int(&b_, 0);
+            PointerRef pr = inline_sampler_ref(raw0, raw1, gv.name, gv.value_type_id);
+            if (pr.kind == PtrKind::Invalid) return pr;
 
             const_global_ptrs_[gkey] = pr;
             return pr;
@@ -5828,6 +6056,7 @@ private:
     }
 
     bool lower_store(const PointerRef &ptr, const AirVal &val, uint32_t align) {
+        note_argbuf_write(ptr);
         if (!bf16_lowering_enabled() && type_uses_bfloat(val.type_id)) {
             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat type (BF16 lowering not implemented)");
         }
@@ -6253,10 +6482,10 @@ private:
                 else out.ssa = nir_i2iN(&b_, s, dbs);
                 return true;
             case 3: // FPToUI
-                out.ssa = nir_f2uN(&b_, src_is_bf16 ? bf16_to_f32(s) : s, dbs);
+                out.ssa = f2int(src_is_bf16 ? bf16_to_f32(s) : s, dbs, false);
                 return true;
             case 4: // FPToSI
-                out.ssa = nir_f2iN(&b_, src_is_bf16 ? bf16_to_f32(s) : s, dbs);
+                out.ssa = f2int(src_is_bf16 ? bf16_to_f32(s) : s, dbs, true);
                 return true;
             case 5: { // UIToFP
                 nir_def *fpv = (sbs == 1) ? nir_b2fN(&b_, s, dst_is_bf16 ? 32u : dbs)
@@ -6273,6 +6502,9 @@ private:
             case 7: { // FPTrunc
                 if (dst_is_bf16) out.ssa = src_is_bf16 ? s : f32_to_bf16(s);
                 else if (src_is_bf16) { nir_def *f32 = bf16_to_f32(s); out.ssa = (dbs == 32u) ? f32 : nir_f2fN(&b_, f32, dbs); }
+                // Metal rounds to nearest, the plain conversion cuts off. The exact one cannot be merged into the arithmetic before it
+                // (+1.3 % code in QuartzCore's shaders), so only kernels get it: a drawn colour differs by less than one step of 8 bits.
+                else if (dbs == 16) out.ssa = to_half(s);
                 else out.ssa = nir_f2fN(&b_, s, dbs);
                 return true;
             }
@@ -6300,6 +6532,44 @@ private:
             default:
                 return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM cast opcode " + std::to_string(opcode));
         }
+    }
+
+    // f32 to half. Metal rounds to nearest, the plain conversion cuts off. The exact one cannot be merged into the arithmetic before it
+    // (+1.3 % code in QuartzCore's shaders), so only kernels get it: a drawn colour differs by less than one step of 8 bits.
+    nir_def *to_half(nir_def *x) {
+        return b_.shader->info.stage == MESA_SHADER_COMPUTE ? nir_f2f16_rtne(&b_, x) : nir_f2f16(&b_, x);
+    }
+
+    // float to integer. Apple's GPUs saturate, also to 8 bits; the hardware has no conversion to 8 bits and would keep the low byte.
+    nir_def *f2int(nir_def *x, uint32_t bits, bool is_signed) {
+        if (bits != 8u) return is_signed ? nir_f2iN(&b_, x, bits) : nir_f2uN(&b_, x, bits);
+        if (!is_signed) return nir_u2u8(&b_, nir_umin(&b_, nir_f2u16(&b_, x), nir_imm_intN_t(&b_, 255, 16)));
+        nir_def *v = nir_imin(&b_, nir_f2i16(&b_, x), nir_imm_intN_t(&b_, 127, 16));
+        return nir_i2i8(&b_, nir_imax(&b_, v, nir_imm_intN_t(&b_, -128, 16)));
+    }
+
+    // round(): halves go away from zero (rint() takes the even neighbour).
+    nir_def *round_away(nir_def *x) {
+        nir_def *t = nir_ftrunc(&b_, x), *frac = nir_fabs(&b_, nir_fsub(&b_, x, t));
+        nir_def *one = nir_bcsel(&b_, nir_flt_imm(&b_, x, 0.0), nir_imm_floatN_t(&b_, -1.0, x->bit_size), nir_imm_floatN_t(&b_, 1.0, x->bit_size));
+        return nir_bcsel(&b_, nir_fge(&b_, frac, nir_imm_floatN_t(&b_, 0.5, x->bit_size)), nir_fadd(&b_, t, one), t);
+    }
+
+    // The sRGB curves of pack_float_to_srgb_unorm4x8 and unpack_unorm4x8_srgb_to_float. Alpha stays linear.
+    nir_def *srgb_curve(nir_def *v, bool encode) {
+        nir_def *c[4];
+        for (unsigned i = 0; i < 4u; ++i) {
+            nir_def *x = nir_channel(&b_, v, i);
+            if (encode) x = nir_fsat(&b_, x);
+            if (i < 3u && encode)
+                x = nir_bcsel(&b_, nir_flt_imm(&b_, x, 0.0031308), nir_fmul_imm(&b_, x, 12.92),
+                              nir_fadd_imm(&b_, nir_fmul_imm(&b_, nir_fpow(&b_, x, nir_imm_float(&b_, 1.0f / 2.4f)), 1.055), -0.055));
+            else if (i < 3u)
+                x = nir_bcsel(&b_, nir_fge(&b_, nir_imm_float(&b_, 0.04045f), x), nir_fmul_imm(&b_, x, 1.0 / 12.92),
+                              nir_fpow(&b_, nir_fmul_imm(&b_, nir_fadd_imm(&b_, x, 0.055), 1.0 / 1.055), nir_imm_float(&b_, 2.4f)));
+            c[i] = x;
+        }
+        return nir_vec4(&b_, c[0], c[1], c[2], c[3]);
     }
 
     nir_def *lower_air_convert(const std::string &name, nir_def *src) {
@@ -6351,7 +6621,7 @@ private:
 
         if (dcls == "f") {
             if (scls == "f") {
-                return (x->bit_size == dbs) ? x : nir_f2fN(&b_, x, dbs);
+                return (x->bit_size == dbs) ? x : (dbs == 16u && x->bit_size == 32u) ? to_half(x) : nir_f2fN(&b_, x, dbs);
             }
             if (scls == "u") {
                 return (x->bit_size == 1) ? nir_b2fN(&b_, x, dbs) : nir_u2fN(&b_, x, dbs);
@@ -6383,7 +6653,7 @@ private:
                     x = nir_fclamp(&b_, x, nir_imm_floatN_t(&b_, 0.0, x->bit_size),
                                    nir_imm_floatN_t(&b_, maxv, x->bit_size));
                 }
-                return nir_f2uN(&b_, x, dbs);
+                return f2int(x, dbs, false);
             }
             if (x->bit_size == 1) {
                 return nir_b2iN(&b_, x, dbs);
@@ -6433,7 +6703,7 @@ private:
                     x = nir_fclamp(&b_, x, nir_imm_floatN_t(&b_, minv, x->bit_size),
                                    nir_imm_floatN_t(&b_, maxv, x->bit_size));
                 }
-                return nir_f2iN(&b_, x, dbs);
+                return f2int(x, dbs, true);
             }
             if (x->bit_size == 1) {
                 if (scls == "s") {
@@ -6529,6 +6799,7 @@ private:
             return true;
         }
         if (ptr.kind != PtrKind::DeviceBuffer) {
+            note_argbuf_write(ptr);
             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "atomic RMW on non-device/non-threadgroup pointer");
         }
         nir_def *buf = opts_.bindless ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
@@ -6595,6 +6866,7 @@ private:
             return true;
         }
         if (ptr.kind != PtrKind::DeviceBuffer) {
+            note_argbuf_write(ptr);
             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "atomic cmpxchg on non-device/non-threadgroup pointer");
         }
         for (auto &b : meta_.bindings) {
@@ -6608,6 +6880,27 @@ private:
         idx.atomic_op = nir_atomic_op_cmpxchg;
         out_def = _nir_build_ssbo_atomic_swap(&b_, cmp->bit_size, buf, off, cmp, nw, idx);
         return true;
+    }
+
+    // is_null_texture() for a texture that is only known when the shader runs. Handle 0 is the null descriptor, and so is the slot of an
+    // argument without a texture: their width is 0, which no real texture has.
+    nir_def *texture_is_missing(const PointerRef &p, const std::string &name) {
+        if (p.is_null_tex || p.kind == PtrKind::Invalid || p.kind == PtrKind::PredicatedOff) return nir_imm_true(&b_);
+        if (!opts_.bindless || p.is_resource_array_ptr) return nir_imm_false(&b_);
+        if (p.kind == PtrKind::GlobalAddr) return nir_ieq_imm(&b_, make_clamped_tier2_slot(p, kTier2MaxTexSlots), 0);
+        if (p.kind != PtrKind::Texture) return nir_imm_false(&b_);
+        uint32_t tex_dim = p.tex_dim;
+        bool is_array = p.tex_array;
+        if (p.is_promoted_tp_argbuf) parse_tex_dim_from_intrinsic(name, tex_dim, is_array);
+        nir_tex_instr *tex = nir_tex_instr_create(b_.shader, 2);
+        tex->op = nir_texop_txs;
+        tex->sampler_dim = tex_dim_to_glsl(tex_dim);
+        tex->dest_type = nir_type_uint32;
+        tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(p));
+        tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b_, 0));
+        nir_def_init(&tex->instr, &tex->def, nir_tex_instr_dest_size(tex), 32);
+        nir_builder_instr_insert(&b_, &tex->instr);
+        return nir_ieq_imm(&b_, nir_channel(&b_, &tex->def, 0), 0);
     }
 
     bool lower_texture_call(const std::string &name,
@@ -6921,6 +7214,27 @@ private:
             return true;
         }
 
+        // Atomic store (tex, data, coord, [layer,] offset, ...) = exchange; atomic load (tex, coord, [layer,] offset, ...) = or with 0
+        if (starts_with(name, "air.atomic_store_explicit_texture_") || starts_with(name, "air.atomic_load_explicit_texture_")) {
+            const bool store = starts_with(name, "air.atomic_store_");
+            const size_t first = store ? 2u : 1u, last = first + (is_array ? 3u : 2u);   // coordinate, layer, offset
+            if (args.size() < last) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " malformed texture atomic args");
+            std::vector<AirVal> next(1, args[0]);
+            next.insert(next.end(), args.begin() + first, args.begin() + last);
+            AirVal data = args[1];
+            if (!store) {
+                uint32_t bits = 32, comps = 4;
+                bool fp = false;
+                get_vec_info(inst.type_id, comps, bits, fp);
+                data = AirVal{};
+                data.type_id = inst.type_id;
+                data.ssa = nir_replicate(&b_, nir_imm_intN_t(&b_, 0, bits), 4);
+            }
+            next.push_back(data);
+            const std::string rest = name.substr(name.find("_explicit_texture_"));
+            return lower_texture_call((store ? "air.atomic_exchange" : "air.atomic_fetch_or") + rest, inst, next, out);
+        }
+
         // 1b. Texture atomics: air.atomic_fetch_<op>_explicit_texture_* / air.atomic_exchange_explicit_texture_*
         if (starts_with(name, "air.atomic_fetch_") || starts_with(name, "air.atomic_exchange_explicit_texture_") ||
             starts_with(name, "air.atomic_compare_exchange_weak_explicit_texture_")) {
@@ -6979,6 +7293,17 @@ private:
                 coord = nir_vec(&b_, lanes, ncomp);
                 ++data_idx;
             }
+            // Compare and exchange as Metal 3.1 calls it: the expected value comes and goes through a pointer, the result is a bool
+            AirVal expected;
+            const bool cmp_ptr = is_cmpxchg && data_idx + 2u < args.size() && args[data_idx].ssa && args[data_idx + 1u].is_ptr;
+            if (cmp_ptr) {
+                nir_def *off = resize_vec(as_i32_sext(args[data_idx].ssa), coord->num_components);
+                nir_def *lanes[4]{};
+                for (uint32_t i = 0; i < coord->num_components; ++i) lanes[i] = i < spatial_c ? nir_iadd(&b_, nir_channel(&b_, coord, i), nir_channel(&b_, off, i)) : nir_channel(&b_, coord, i);
+                coord = nir_vec(&b_, lanes, coord->num_components);
+                ++data_idx;
+                if (!lower_load(args[data_idx].ptr, args[data_idx + 1u].type_id, 16, expected)) return false;
+            }
             if (coord->num_components < 4) coord = resize_vec(coord, 4);
             nir_def *sample0 = nir_imm_int(&b_, 0);
             nir_def *h = opts_.bindless ? make_tex_bindless_handle(tex_ptr)
@@ -6990,10 +7315,10 @@ private:
             };
             nir_def *old_scalar = nullptr;
             if (is_cmpxchg) {
-                if (data_idx + 1u >= args.size() || !args[data_idx].ssa || !args[data_idx + 1u].ssa) {
+                if (data_idx + 1u >= args.size() || !(cmp_ptr ? expected.ssa : args[data_idx].ssa) || !args[data_idx + 1u].ssa) {
                     return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing cmpxchg operands");
                 }
-                nir_def *cmp_s = nir_channel(&b_, args[data_idx].ssa, 0);
+                nir_def *cmp_s = nir_channel(&b_, cmp_ptr ? expected.ssa : args[data_idx].ssa, 0);
                 nir_def *val_s = nir_channel(&b_, args[data_idx + 1u].ssa, 0);
                 const enum pipe_format afmt = atomic_pipe_format(cmp_s->bit_size);
                 if (afmt == PIPE_FORMAT_NONE || cmp_s->bit_size != val_s->bit_size) {
@@ -7041,9 +7366,14 @@ private:
                 }
             }
             out.type_id = inst.type_id;
+            if (cmp_ptr) {
+                out.ssa = nir_ieq(&b_, old_scalar, nir_channel(&b_, expected.ssa, 0));
+                expected.ssa = nir_vector_insert_imm(&b_, expected.ssa, old_scalar, 0);
+                return lower_store(args[data_idx].ptr, expected, 16);
+            }
             if (dnc > 1u) {
                 nir_def *z = nir_imm_intN_t(&b_, 0, old_scalar->bit_size);
-                nir_def *lanes[4] = {old_scalar, z, z, z};
+                nir_def *lanes[4] = {old_scalar, z, z, nir_imm_intN_t(&b_, 1, old_scalar->bit_size)};   // like any one-channel texel
                 out.ssa = nir_vec(&b_, lanes, std::min(dnc, 4u));
             } else {
                 out.ssa = old_scalar;
@@ -7103,8 +7433,40 @@ private:
             nir_def_init(&tex->instr, &tex->def, res_comps, 32);
             nir_builder_instr_insert(&b_, &tex->instr);
             nir_def *val = (res_comps > 1) ? nir_channel(&b_, &tex->def, std::min(comp, res_comps - 1)) : &tex->def;
+            const bool layers = starts_with(name, "air.get_array_size_");
+            const bool by_handle = tex_ptr.kind == PtrKind::GlobalAddr || tex_ptr.is_promoted_tp_argbuf;
+            if (layers && dim == GLSL_SAMPLER_DIM_CUBE && !by_handle && (tex_ptr.access & NM_AIR_ACCESS_WRITE)) {
+                val = nir_udiv_imm(&b_, val, 6);   // a cube that the shader writes is bound as 6 * n layers (nm_v2_cube_desc_as_layers)
+            }
+            if (dim != GLSL_SAMPLER_DIM_BUF && (!layers || by_handle)) {
+                val = nir_umax_imm(&b_, val, 1);   // a missing texture is 1 x 1 for a shader, not 0 (x / width stays finite)
+            }
             out.type_id = inst.type_id;
             out.ssa = cast_sysval_to_type(val, inst.type_id);
+            return true;
+        }
+
+        // Level of detail that a sample here would use: (tex, smp, [i32 depth flag,] coord, i32). x = clamped to the texture and sampler, y = as computed
+        if ((starts_with(name, "air.calculate_clamped_lod_") || starts_with(name, "air.calculate_unclamped_lod_")) &&
+            args.size() >= 3 && args[1].is_ptr && opts_.bindless && entry_.stage == AirStage::Fragment) {
+            const size_t ci = (args[2].ssa && !is_fp_type(args[2].type_id) && args.size() > 3) ? 3u : 2u;
+            nir_def *coord = args[ci].ssa;
+            if (!coord) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing coord");
+            if (coord->bit_size == 16) coord = nir_f2f32(&b_, coord);
+            const uint32_t n = is_array ? ccomps - 1u : ccomps;   // no layer here
+            nir_tex_instr *tex = nir_tex_instr_create(b_.shader, 3);
+            tex->op = nir_texop_lod;
+            tex->sampler_dim = dim;
+            tex->is_array = is_array;
+            tex->coord_components = static_cast<uint8_t>(n);
+            tex->dest_type = nir_type_float32;
+            tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(tex_ptr));
+            tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, make_sampler_bindless_handle(args[1].ptr));
+            tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, resize_vec(coord, n));
+            nir_def_init(&tex->instr, &tex->def, 2, 32);
+            nir_builder_instr_insert(&b_, &tex->instr);
+            out.type_id = inst.type_id;
+            out.ssa = nir_channel(&b_, &tex->def, starts_with(name, "air.calculate_clamped") ? 0 : 1);
             return true;
         }
 
@@ -7135,6 +7497,25 @@ private:
             }
             const bool is_ms = (dim == GLSL_SAMPLER_DIM_MS) || contains(name, "2d_ms");
             nir_def *coord = as_u32(args[ai++].ssa);
+            if (dim == GLSL_SAMPLER_DIM_CUBE) {   // (coord, face[, array_idx], lod[, clamp_mode])
+                if (ai >= args.size() || !args[ai].ssa) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing face");
+                nir_def *face = as_u32(args[ai++].ssa), *cube = nullptr, *lod = nir_imm_int(&b_, 0);
+                if (is_array && ai < args.size() && args[ai].ssa) cube = as_u32(args[ai++].ssa);
+                if (ai < args.size() && args[ai].ssa) lod = as_u32(args[ai].ssa);
+                nir_def *color = read_cube_texel(rtex_ptr, name, coord, face, cube, lod, dest_alu, dbs);
+                if (!color) return false;
+                color = resize_vec(color, dnc);
+                out.type_id = inst.type_id;
+                if (returns_sparse_struct) {
+                    out.is_agg = true;
+                    AirVal cval; cval.type_id = color_tid; cval.ssa = color;
+                    AirVal rval; rval.type_id = cur_mod_->types[inst.type_id].fields[1]; rval.ssa = nir_imm_intN_t(&b_, 1, 8);
+                    out.agg = {cval, rval};
+                } else {
+                    out.ssa = color;
+                }
+                return true;
+            }
             const uint32_t spatial_c = is_array ? (ccomps - 1u) : ccomps;
             nir_def *arr_idx = nullptr;
             if (is_array && ai < args.size() && args[ai].ssa && args[ai].ssa->num_components == 1) {
@@ -7156,6 +7537,29 @@ private:
                 coord = nir_vec(&b_, lanes, ccomps);
             }
             nir_def *extra = (ai < args.size() && args[ai].ssa) ? as_u32(args[ai].ssa) : nir_imm_int(&b_, 0);
+
+            // A read_write texture in a shader with texture.fence(): the read must see what this thread wrote, and txf goes
+            // through the texture cache (and may be merged with an earlier read). An image load does neither.
+            if (opts_.bindless && !is_ms && (rtex_ptr.access & NM_AIR_ACCESS_WRITE) && uses_texture_fence()) {
+                struct _nir_bindless_image_load_indices li{};
+                li.image_dim = dim;
+                li.image_array = is_array;
+                li.format = PIPE_FORMAT_NONE;
+                li.access = ACCESS_COHERENT;
+                li.dest_type = dest_alu;
+                nir_def *h = dim == GLSL_SAMPLER_DIM_BUF ? make_tex_bindless_handle(rtex_ptr) : make_tex_mip_write_bindless_handle(rtex_ptr, extra);
+                if (!h) return false;
+                out.type_id = inst.type_id;
+                out.ssa = resize_vec(_nir_build_bindless_image_load(&b_, 4, dbs, h, resize_vec(coord, 4), nir_imm_int(&b_, 0), nir_imm_int(&b_, 0), li), dnc);
+                if (returns_sparse_struct) {
+                    out.is_agg = true;
+                    AirVal cval; cval.type_id = color_tid; cval.ssa = out.ssa;
+                    AirVal rval; rval.type_id = cur_mod_->types[inst.type_id].fields[1]; rval.ssa = nir_imm_intN_t(&b_, 1, 8);
+                    out.agg = {cval, rval};
+                    out.ssa = nullptr;
+                }
+                return true;
+            }
 
             std::vector<nir_tex_src> srcs;
             if (opts_.bindless) {
@@ -7428,6 +7832,8 @@ private:
     uint32_t cur_fn_total_bbs_ = 0;
 
 #include "air_imageblock.inc"
+#include "air_stage_in.inc"
+#include "air_builtins.inc"
 
     bool lower_intrinsic_call(const std::string &name,
                               const AirInst &inst,
@@ -7435,6 +7841,10 @@ private:
                               AirVal &out) {
         out.type_id = inst.type_id;
 
+        if (is_patch() && name == "air.get_num_patch_control_points") {
+            out.ssa = cast_sysval_to_type(patch_size(), inst.type_id);
+            return true;
+        }
         if (bf16_lowering_enabled()) {
             bool any_bf16 = is_bf16_type(inst.type_id);
             for (size_t i = 0; !any_bf16 && i < args.size(); ++i) {
@@ -7449,6 +7859,7 @@ private:
                     starts_with(name, "llvm.memset.") ||
                     starts_with(name, "air.simdgroup_matrix_8x8_") ||
                     starts_with(name, "air.simdgroup_async_copy_");
+                if (!bf16_aware && lower_bf16_through_f32(name, inst, args, out)) return true;
                 if (!bf16_aware) {
                     return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported BF16 intrinsic: " + name);
                 }
@@ -7660,7 +8071,7 @@ private:
                 nir_def *dy = fine ? nir_ddy_fine(&b_, src) : nir_ddy(&b_, src);
                 deriv = nir_fadd(&b_, nir_fabs(&b_, dx), nir_fabs(&b_, dy));
             }
-            out.ssa = widen_f16 ? nir_f2f16(&b_, deriv) : deriv;
+            out.ssa = widen_f16 ? to_half(deriv) : deriv;
             return true;
         }
 
@@ -7786,7 +8197,7 @@ private:
         }
 
         // Null texture helpers: air.get_null_texture_* / air.is_null_texture_*
-        if (starts_with(name, "air.get_null_texture_")) {
+        if (starts_with(name, "air.get_null_texture_") || starts_with(name, "air.get_null_depth_")) {
             out.is_ptr = true;
             out.ptr.kind = PtrKind::Texture;
             out.ptr.is_null_tex = true;
@@ -7794,7 +8205,7 @@ private:
             out.ptr.byte_offset = nir_imm_int(&b_, 0);
             return true;
         }
-        if (starts_with(name, "air.is_null_texture_")) {
+        if (starts_with(name, "air.is_null_texture_") || starts_with(name, "air.is_null_depth_")) {
             // B1-P0.4: Check null_tex_cond BEFORE recursing into Selected leaves so 3-way texture
             // PHIs (T0, T1, null) properly report true when null!
             auto eval_tex_is_null = [&](auto &self, const PointerRef &tp) -> nir_def * {
@@ -7802,7 +8213,7 @@ private:
                 if (tp.kind == PtrKind::Selected && tp.sel_cond && tp.sel_true && tp.sel_false) {
                     return nir_bcsel(&b_, tp.sel_cond, self(self, *tp.sel_true), self(self, *tp.sel_false));
                 }
-                return nir_imm_bool(&b_, tp.is_null_tex || tp.kind == PtrKind::Invalid || tp.kind == PtrKind::PredicatedOff);
+                return texture_is_missing(tp, name);
             };
             if (!args.empty() && args[0].is_ptr) {
                 out.ssa = eval_tex_is_null(eval_tex_is_null, args[0].ptr);
@@ -7847,6 +8258,8 @@ private:
             starts_with(name, "air.atomic_exchange_explicit_texture_") ||
             starts_with(name, "air.atomic_compare_exchange_weak_explicit_texture_") ||
             starts_with(name, "air.gather_") ||
+            starts_with(name, "air.atomic_load_explicit_texture_") || starts_with(name, "air.atomic_store_explicit_texture_") ||
+            starts_with(name, "air.calculate_clamped_lod_") || starts_with(name, "air.calculate_unclamped_lod_") ||
             starts_with(name, "air.get_width_texture_") || starts_with(name, "air.get_width_depth_") ||
             starts_with(name, "air.get_height_texture_") || starts_with(name, "air.get_height_depth_") ||
             starts_with(name, "air.get_depth_texture_") ||
@@ -7874,7 +8287,7 @@ private:
             nir_def *c2 = nir_fmul_imm(&b_, nir_u2f32(&b_, nir_iand_imm(&b_, nir_ushr_imm(&b_, u, 20), 0x3FF)), 1.0 / 1023.0);
             nir_def *c3 = nir_fmul_imm(&b_, nir_u2f32(&b_, nir_ushr_imm(&b_, u, 30)), 1.0 / 3.0);
             nir_def *v = nir_vec4(&b_, c0, c1, c2, c3);
-            out.ssa = (bs == 16) ? nir_f2f16(&b_, v) : v;
+            out.ssa = (bs == 16) ? to_half(v) : v;
             return true;
         }
         if ((starts_with(name, "air.pack.unorm.rgb10a2.") || starts_with(name, "air.pack.unorm10a2.")) &&
@@ -7889,23 +8302,39 @@ private:
                               nir_ior(&b_, nir_ishl_imm(&b_, bl, 20), nir_ishl_imm(&b_, a, 30)));
             return true;
         }
+        if (starts_with(name, "air.unpack.unorm4x8.srgb.") && !args.empty() && args[0].ssa) {   // alpha stays linear
+            nir_def *v = nir_unpack_unorm_4x8(&b_, as_u32(args[0].ssa)), *c = nir_format_srgb_to_linear(&b_, nir_channels(&b_, v, 0x7));
+            v = nir_vec4(&b_, nir_channel(&b_, c, 0), nir_channel(&b_, c, 1), nir_channel(&b_, c, 2), nir_channel(&b_, v, 3));
+            out.ssa = (contains(name, "f16") && opts_.allow_fp16) ? nir_f2f16(&b_, v) : v;
+            return true;
+        }
+        if (starts_with(name, "air.pack.unorm4x8.srgb.") && !args.empty() && args[0].ssa && args[0].ssa->num_components == 4u) {
+            nir_def *v = args[0].ssa;
+            if (v->bit_size == 16) v = nir_f2f32(&b_, v);
+            v = nir_fsat(&b_, v);
+            nir_def *c = nir_format_linear_to_srgb(&b_, nir_channels(&b_, v, 0x7));
+            out.ssa = nir_pack_unorm_4x8(&b_, nir_vec4(&b_, nir_channel(&b_, c, 0), nir_channel(&b_, c, 1), nir_channel(&b_, c, 2), nir_channel(&b_, v, 3)));
+            return true;
+        }
         if ((starts_with(name, "air.unpack.unorm.4x8.") || starts_with(name, "air.unpack.unorm4x8.")) &&
             !args.empty() && args[0].ssa) {
             nir_def *v = nir_unpack_unorm_4x8(&b_, as_u32(args[0].ssa));
-            out.ssa = (contains(name, "f16") && opts_.allow_fp16) ? nir_f2f16(&b_, v) : v;
+            if (contains(name, "srgb")) v = srgb_curve(v, false);
+            out.ssa = (contains(name, "f16") && opts_.allow_fp16) ? to_half(v) : v;
             return true;
         }
         if ((starts_with(name, "air.pack.unorm.4x8.") || starts_with(name, "air.pack.unorm4x8.")) &&
             !args.empty() && args[0].ssa) {
             nir_def *v = args[0].ssa;
             if (v->bit_size == 16) v = nir_f2f32(&b_, v);
+            if (contains(name, "srgb")) v = srgb_curve(v, true);
             out.ssa = nir_pack_unorm_4x8(&b_, v);
             return true;
         }
         if ((starts_with(name, "air.unpack.snorm.4x8.") || starts_with(name, "air.unpack.snorm4x8.")) &&
             !args.empty() && args[0].ssa) {
             nir_def *v = nir_unpack_snorm_4x8(&b_, as_u32(args[0].ssa));
-            out.ssa = (contains(name, "f16") && opts_.allow_fp16) ? nir_f2f16(&b_, v) : v;
+            out.ssa = (contains(name, "f16") && opts_.allow_fp16) ? to_half(v) : v;
             return true;
         }
         if ((starts_with(name, "air.pack.snorm.4x8.") || starts_with(name, "air.pack.snorm4x8.")) &&
@@ -7918,7 +8347,7 @@ private:
         if ((starts_with(name, "air.unpack.unorm.2x16.") || starts_with(name, "air.unpack.unorm2x16.")) &&
             !args.empty() && args[0].ssa) {
             nir_def *v = nir_unpack_unorm_2x16(&b_, as_u32(args[0].ssa));
-            out.ssa = (contains(name, "f16") && opts_.allow_fp16) ? nir_f2f16(&b_, v) : v;
+            out.ssa = (contains(name, "f16") && opts_.allow_fp16) ? to_half(v) : v;
             return true;
         }
         if ((starts_with(name, "air.pack.unorm.2x16.") || starts_with(name, "air.pack.unorm2x16.")) &&
@@ -7931,7 +8360,7 @@ private:
         if ((starts_with(name, "air.unpack.snorm.2x16.") || starts_with(name, "air.unpack.snorm2x16.")) &&
             !args.empty() && args[0].ssa) {
             nir_def *v = nir_unpack_snorm_2x16(&b_, as_u32(args[0].ssa));
-            out.ssa = (contains(name, "f16") && opts_.allow_fp16) ? nir_f2f16(&b_, v) : v;
+            out.ssa = (contains(name, "f16") && opts_.allow_fp16) ? to_half(v) : v;
             return true;
         }
         if ((starts_with(name, "air.pack.snorm.2x16.") || starts_with(name, "air.pack.snorm2x16.")) &&
@@ -7961,7 +8390,7 @@ private:
             nir_def *g = nir_fmul_imm(&b_, nir_u2f32(&b_, nir_iand_imm(&b_, nir_ushr_imm(&b_, u, 5), 0x3F)), 1.0 / 63.0);
             nir_def *bl = nir_fmul_imm(&b_, nir_u2f32(&b_, nir_iand_imm(&b_, nir_ushr_imm(&b_, u, 11), 0x1F)), 1.0 / 31.0);
             nir_def *v = nir_vec3(&b_, r, g, bl);
-            out.ssa = (contains(name, "f16") && opts_.allow_fp16) ? nir_f2f16(&b_, v) : v;
+            out.ssa = (contains(name, "f16") && opts_.allow_fp16) ? to_half(v) : v;
             return true;
         }
 
@@ -8232,7 +8661,11 @@ private:
             out.ssa = nir_ftrunc(&b_, a0());
             return true;
         }
-        if ((starts_with(op, "air.rint.") || starts_with(op, "air.round.") ||
+        if ((starts_with(op, "air.round.") || starts_with(op, "llvm.round.")) && a0()) {
+            out.ssa = round_away(a0());
+            return true;
+        }
+        if ((starts_with(op, "air.rint.") ||
              starts_with(op, "llvm.rint.") || starts_with(op, "llvm.roundeven.")) && a0()) {
             out.ssa = nir_fround_even(&b_, a0());
             return true;
@@ -8264,20 +8697,20 @@ private:
         if (starts_with(op, "air.sinpi.") && a0()) {
             nir_def *x = a0();
             nir_def *s32 = nir_fsin(&b_, scaled_pi_rad32(x));
-            out.ssa = (x->bit_size == 16) ? nir_f2f16(&b_, s32) : s32;
+            out.ssa = (x->bit_size == 16) ? to_half(s32) : s32;
             return true;
         }
         if (starts_with(op, "air.cospi.") && a0()) {
             nir_def *x = a0();
             nir_def *c32 = nir_fcos(&b_, scaled_pi_rad32(x));
-            out.ssa = (x->bit_size == 16) ? nir_f2f16(&b_, c32) : c32;
+            out.ssa = (x->bit_size == 16) ? to_half(c32) : c32;
             return true;
         }
         if (starts_with(op, "air.tanpi.") && a0()) {
             nir_def *x = a0();
             nir_def *rad = scaled_pi_rad32(x);
             nir_def *t32 = nir_fdiv(&b_, nir_fsin(&b_, rad), nir_fcos(&b_, rad));
-            out.ssa = (x->bit_size == 16) ? nir_f2f16(&b_, t32) : t32;
+            out.ssa = (x->bit_size == 16) ? to_half(t32) : t32;
             return true;
         }
         if ((starts_with(op, "air.sincos.") || starts_with(op, "air.sincospi.")) && a0()) {
@@ -8289,8 +8722,8 @@ private:
                 nir_def *rad = scaled_pi_rad32(x);
                 nir_def *s32 = nir_fsin(&b_, rad);
                 nir_def *c32 = nir_fcos(&b_, rad);
-                sv = (x->bit_size == 16) ? nir_f2f16(&b_, s32) : s32;
-                cv = (x->bit_size == 16) ? nir_f2f16(&b_, c32) : c32;
+                sv = (x->bit_size == 16) ? to_half(s32) : s32;
+                cv = (x->bit_size == 16) ? to_half(c32) : c32;
             } else {
                 sv = nir_fsin(&b_, x);
                 cv = nir_fcos(&b_, x);
@@ -8348,6 +8781,18 @@ private:
                 return true;
             }
             out.ssa = fracpart;
+            return true;
+        }
+        // frexp: x = m * 2^e with |m| in [0.5, 1); 0, inf and nan keep their value and get e = 0. Half goes through 32 bit.
+        if (starts_with(op, "air.frexp.") && a0() && args.size() >= 2 && args[1].is_ptr) {
+            nir_def *x = a0();
+            const bool half = x->bit_size == 16;
+            nir_def *v = half ? nir_f2f32(&b_, x) : x;
+            nir_def *biased = nir_iand_imm(&b_, nir_ushr_imm(&b_, v, 23), 0xff);
+            nir_def *plain = nir_ior(&b_, nir_ieq_imm(&b_, biased, 0), nir_ieq_imm(&b_, biased, 0xff));
+            nir_def *m = nir_bcsel(&b_, plain, v, nir_ior_imm(&b_, nir_iand_imm(&b_, v, 0x807fffffu), 0x3f000000u));
+            if (!store_int_parts(args[1].ptr, nir_bcsel(&b_, plain, nir_imm_intN_t(&b_, 0, 32), nir_iadd_imm(&b_, biased, -126)))) return false;
+            out.ssa = half ? to_half(m) : m;
             return true;
         }
         if ((starts_with(op, "air.exp2.") || starts_with(op, "llvm.exp2.")) && a0()) {
@@ -8475,6 +8920,10 @@ private:
             return true;
         }
         // Integer min/max/abs/bitops
+        if (starts_with(op, "llvm.uadd.sat.") && a0() && a1()) { out.ssa = nir_uadd_sat(&b_, a0(), a1()); return true; }
+        if (starts_with(op, "llvm.usub.sat.") && a0() && a1()) { out.ssa = nir_usub_sat(&b_, a0(), a1()); return true; }
+        if (starts_with(op, "llvm.sadd.sat.") && a0() && a1()) { out.ssa = nir_iadd_sat(&b_, a0(), a1()); return true; }
+        if (starts_with(op, "llvm.ssub.sat.") && a0() && a1()) { out.ssa = nir_isub_sat(&b_, a0(), a1()); return true; }
         if ((starts_with(op, "air.max.s.") || starts_with(op, "llvm.smax.")) && a0() && a1()) {
             out.ssa = nir_imax(&b_, a0(), a1()); return true;
         }
@@ -8580,6 +9029,10 @@ private:
                 return true;
             }
         }
+        if (lower_wide_integer_builtin(op, args, out)) return true;
+        bool handled = false;
+        if (!lower_more_builtins(op, inst, args, out, handled)) return false;
+        if (handled) return true;
         if (starts_with(op, "air.mul24.") && a0() && a1()) {
             out.ssa = contains(op, ".s.") ? nir_imul24(&b_, a0(), a1()) : nir_umul24(&b_, a0(), a1());
             return true;
@@ -8655,6 +9108,24 @@ private:
             nir_def *ep = nir_fexp2(&b_, nir_fadd(&b_, kx, m1));
             nir_def *em = nir_fexp2(&b_, nir_fadd(&b_, nir_fneg(&b_, kx), m1));
             out.ssa = starts_with(op, "air.sinh.") ? nir_fsub(&b_, ep, em) : nir_fadd(&b_, ep, em);
+            return true;
+        }
+        // Inverse hyperbolics, in 32 bit also for half (x * x overflows there from 256 on). Factor 0.693 = ln 2.
+        if ((starts_with(op, "air.asinh.") || starts_with(op, "air.acosh.") || starts_with(op, "air.atanh.")) && a0()) {
+            const bool half = a0()->bit_size == 16;
+            nir_def *x = half ? nir_f2f32(&b_, a0()) : a0(), *l = nullptr;
+            nir_def *one = nir_imm_floatN_t(&b_, 1.0, 32);
+            if (starts_with(op, "air.atanh.")) {
+                l = nir_fmul_imm(&b_, nir_flog2(&b_, nir_fdiv(&b_, nir_fadd(&b_, one, x), nir_fsub(&b_, one, x))), 0.34657359027997264);
+            } else {
+                const bool sinh = starts_with(op, "air.asinh.");
+                nir_def *ax = sinh ? nir_fabs(&b_, x) : x, *xx = nir_fmul(&b_, x, x);
+                nir_def *root = nir_fsqrt(&b_, sinh ? nir_fadd(&b_, xx, one) : nir_fsub(&b_, xx, one));
+                nir_def *big = nir_flt(&b_, nir_imm_floatN_t(&b_, 1e9, 32), ax);   // there root = x, and x * x would overflow
+                l = nir_fmul_imm(&b_, nir_bcsel(&b_, big, nir_fadd(&b_, nir_flog2(&b_, ax), one), nir_flog2(&b_, nir_fadd(&b_, ax, root))), 0.6931471805599453);
+                if (sinh) l = nir_bcsel(&b_, nir_flt(&b_, x, nir_imm_floatN_t(&b_, 0.0, 32)), nir_fneg(&b_, l), l);
+            }
+            out.ssa = half ? to_half(l) : l;
             return true;
         }
         // Bitfield extract & insert: air.extract_bits.{u,s}.* / air.insert_bits.*
@@ -8762,10 +9233,6 @@ private:
             meta_.uses_subgroups = true;
             nir_def *v = a0();
             const bool is_quad = starts_with(op, "air.quad_");
-            if (!is_quad && func_uses_sgm_) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
-            }
             const bool is_fp = contains(op, "f32") || contains(op, "f16");
             const bool is_s = contains(op, ".s.");
             nir_op rop = nir_op_iadd;
@@ -8778,7 +9245,7 @@ private:
             else if (contains(op, "_xor."))     rop = nir_op_ixor;
             struct _nir_reduce_indices ridx{};
             ridx.reduction_op = static_cast<unsigned>(rop);
-            ridx.cluster_size = is_quad ? 4u : 0u;
+            ridx.cluster_size = is_quad ? 4u : (func_uses_sgm_ && !one_simdgroup_per_wave()) ? 32u : 0u;
             out.ssa = apply_per_comp(v, [&](nir_def *c) { return _nir_build_reduce(&b_, c, ridx); });
             return true;
         }
@@ -8787,10 +9254,6 @@ private:
              starts_with(op, "air.simd_prefix_exclusive_sum.") ||
              starts_with(op, "air.simd_prefix_inclusive_product.") ||
              starts_with(op, "air.simd_prefix_exclusive_product.")) && a0()) {
-            if (func_uses_sgm_) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
-            }
             meta_.uses_subgroups = true;
             nir_def *v = a0();
             const bool is_inc = contains(op, "_inclusive_");
@@ -8801,11 +9264,13 @@ private:
             if (is_inc) {
                 struct _nir_inclusive_scan_indices sidx{};
                 sidx.reduction_op = static_cast<unsigned>(rop);
-                out.ssa = apply_per_comp(v, [&](nir_def *c) { return _nir_build_inclusive_scan(&b_, c, sidx); });
+                out.ssa = in_each_simdgroup(v->num_components, v->bit_size, [&]() {
+                    return apply_per_comp(v, [&](nir_def *c) { return _nir_build_inclusive_scan(&b_, c, sidx); }); });
             } else {
                 struct _nir_exclusive_scan_indices sidx{};
                 sidx.reduction_op = static_cast<unsigned>(rop);
-                out.ssa = apply_per_comp(v, [&](nir_def *c) { return _nir_build_exclusive_scan(&b_, c, sidx); });
+                out.ssa = in_each_simdgroup(v->num_components, v->bit_size, [&]() {
+                    return apply_per_comp(v, [&](nir_def *c) { return _nir_build_exclusive_scan(&b_, c, sidx); }); });
             }
             return true;
         }
@@ -8819,6 +9284,31 @@ private:
             nir_def *lane = as_u32(a1());
             if (func_uses_sgm_) lane = sgm_mask_lane(lane);
             out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, lane); });
+            return true;
+        }
+        if ((starts_with(op, "air.simd_shuffle_and_fill_down.") ||
+             starts_with(op, "air.simd_shuffle_and_fill_up.")) &&
+            args.size() == 4 && a0() && a1() && a2() && args[3].ssa) {
+            // AIR (data, fill, delta, modulo). Metal partitions the SIMD
+            // group into power-of-two clusters. Check the unmasked shift
+            // so a full-width shift reads fill at the original lane.
+            meta_.uses_subgroups = true;
+            const bool down = starts_with(op, "air.simd_shuffle_and_fill_down.");
+            nir_def *inv = nir_load_subgroup_invocation(&b_);
+            nir_def *width = as_u32(args[3].ssa);
+            nir_def *delta = as_u32(a2());
+            nir_def *mask = nir_iadd_imm(&b_, width, -1);
+            nir_def *lane = nir_iand(&b_, inv, mask);
+            nir_def *pos = down ? nir_iadd(&b_, lane, delta) : nir_isub(&b_, lane, delta);
+            nir_def *target = nir_ior(&b_, nir_iand(&b_, inv, nir_inot(&b_, mask)),
+                                     nir_iand(&b_, pos, mask));
+            if (func_uses_sgm_) target = sgm_mask_lane(target);
+            auto read = [&](nir_def *v) {
+                return apply_per_comp(v, [&](nir_def *c) { return _nir_build_shuffle(&b_, c, target); });
+            };
+            nir_def *value = read(a0());
+            nir_def *fill = read(a1());
+            out.ssa = nir_bcsel(&b_, nir_ult(&b_, pos, width), value, fill);
             return true;
         }
         if (starts_with(op, "air.simd_shuffle_down.") && a0() && a1()) {
@@ -8881,65 +9371,56 @@ private:
             return true;
         }
         if (starts_with(op, "air.simd_broadcast_first.") && a0()) {
-            if (func_uses_sgm_) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
-            }
             meta_.uses_subgroups = true;
-            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_read_first_invocation(&b_, c); });
+            nir_def *v = a0();
+            out.ssa = in_each_simdgroup(v->num_components, v->bit_size, [&]() {
+                return apply_per_comp(v, [&](nir_def *c) { return _nir_build_read_first_invocation(&b_, c); }); });
             return true;
         }
         // 4. Subgroup votes, ballot, active_threads_mask, elect
         if (op == "air.simd_all" && a0()) {
-            if (func_uses_sgm_) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
-            }
             meta_.uses_subgroups = true;
             nir_def *cond = (a0()->bit_size == 1) ? a0() : nir_ine_imm(&b_, a0(), 0);
-            out.ssa = _nir_build_vote_all(&b_, 1, cond);
+            out.ssa = func_uses_sgm_ ? nir_ieq_imm(&b_, simdgroup_ballot(nir_inot(&b_, cond)), 0) : _nir_build_vote_all(&b_, 1, cond);
             return true;
         }
         if (op == "air.simd_any" && a0()) {
-            if (func_uses_sgm_) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
-            }
             meta_.uses_subgroups = true;
             nir_def *cond = (a0()->bit_size == 1) ? a0() : nir_ine_imm(&b_, a0(), 0);
-            out.ssa = _nir_build_vote_any(&b_, 1, cond);
+            out.ssa = func_uses_sgm_ ? nir_ine_imm(&b_, simdgroup_ballot(cond), 0) : _nir_build_vote_any(&b_, 1, cond);
             return true;
         }
         if (starts_with(op, "air.simd_ballot") && a0()) {
-            if (func_uses_sgm_) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
-            }
             meta_.uses_subgroups = true;
             uint32_t dnc = 1, dbs = 64; bool dfp = false;
             get_vec_info(inst.type_id, dnc, dbs, dfp);
             nir_def *cond = (a0()->bit_size == 1) ? a0() : nir_ine_imm(&b_, a0(), 0);
-            out.ssa = _nir_build_ballot(&b_, 1, dbs, cond);
+            out.ssa = func_uses_sgm_ ? nir_u2uN(&b_, simdgroup_ballot(cond), dbs) : _nir_build_ballot(&b_, 1, dbs, cond);
             return true;
         }
         if (starts_with(op, "air.simd_active_threads_mask")) {
-            if (func_uses_sgm_) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
-            }
             meta_.uses_subgroups = true;
             uint32_t dnc = 1, dbs = 64; bool dfp = false;
             get_vec_info(inst.type_id, dnc, dbs, dfp);
-            out.ssa = _nir_build_ballot(&b_, 1, dbs, nir_imm_true(&b_));
+            out.ssa = func_uses_sgm_ ? nir_u2uN(&b_, simdgroup_ballot(nir_imm_true(&b_)), dbs)
+                                     : _nir_build_ballot(&b_, 1, dbs, nir_imm_true(&b_));
+            return true;
+        }
+        // simd_vote::any() and all(): the argument is a 64-bit lane mask.
+        if ((starts_with(op, "air.simd_vote_any.") || starts_with(op, "air.simd_vote_all.")) && a0()) {
+            meta_.uses_subgroups = true;
+            nir_def *vote = nir_u2u32(&b_, a0()); // all() wants all 32 bits on Apple GPUs, also in a short or partly active group
+            nir_def *r = starts_with(op, "air.simd_vote_any.") ? nir_ine_imm(&b_, vote, 0) : nir_ieq_imm(&b_, vote, 0xffffffffu);
+            uint32_t dnc = 1, dbs = 1; bool dfp = false;
+            get_vec_info(inst.type_id, dnc, dbs, dfp);
+            out.ssa = (dbs == 1) ? r : nir_b2iN(&b_, r, dbs);
             return true;
         }
         if (op == "air.simd_is_first") {
-            if (func_uses_sgm_) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
-            }
             meta_.uses_subgroups = true;
-            out.ssa = _nir_build_elect(&b_, 1);
+            out.ssa = func_uses_sgm_ ? nir_ieq(&b_, nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), 31),
+                                              nir_find_lsb(&b_, simdgroup_ballot(nir_imm_true(&b_))))
+                                     : _nir_build_elect(&b_, 1);
             return true;
         }
         if (op == "air.simd_is_helper_thread") {
@@ -8951,11 +9432,8 @@ private:
             out.ssa = (dbs == 1) ? h : nir_b2iN(&b_, h, dbs);
             return true;
         }
+        // Only a hint for a faster path. In a kernel with virtual 32-lane groups both halves are asked: "no" too often, never a wrong "yes".
         if (starts_with(op, "air.is_uniform.") && a0()) {
-            if (func_uses_sgm_) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
-            }
             meta_.uses_subgroups = true;
             nir_def *v = a0();
             const unsigned nc = std::min<unsigned>(v->num_components, 16u);
@@ -8963,11 +9441,12 @@ private:
             for (unsigned ci = 0; ci < nc; ++ci) {
                 nir_def *c = nir_channel(&b_, v, ci);
                 if (c->bit_size == 1) c = nir_b2i32(&b_, c);
-                nir_def *first = _nir_build_read_first_invocation(&b_, c);
+                nir_def *first = in_each_simdgroup(1u, c->bit_size, [&]() { return _nir_build_read_first_invocation(&b_, c); });
                 nir_def *eq = nir_ieq(&b_, c, first);
                 all_eq = all_eq ? nir_iand(&b_, all_eq, eq) : eq;
             }
-            nir_def *voted = _nir_build_vote_all(&b_, 1, all_eq ? all_eq : nir_imm_true(&b_));
+            nir_def *same = all_eq ? all_eq : nir_imm_true(&b_);
+            nir_def *voted = func_uses_sgm_ ? nir_ieq_imm(&b_, simdgroup_ballot(nir_inot(&b_, same)), 0) : _nir_build_vote_all(&b_, 1, same);
             uint32_t dnc = 1, dbs = 1; bool dfp = false;
             get_vec_info(inst.type_id, dnc, dbs, dfp);
             out.ssa = (dbs == 1) ? voted : nir_b2iN(&b_, voted, dbs);
@@ -9288,7 +9767,9 @@ private:
             return lower_store(offset_ptr_bytes(args[1].ptr, d0), v0, elem_bytes) &&
                    lower_store(offset_ptr_bytes(args[1].ptr, d1), v1, elem_bytes);
         }
-        if (starts_with(op, "air.simdgroup_matrix_8x8_multiply_accumulate.") && args.size() >= 3 &&
+        const bool matmad4 = is_agx2_matmad(op) && contains(op, "matmad4x4.");
+        if ((starts_with(op, "air.simdgroup_matrix_8x8_multiply_accumulate.") || matmad4 ||
+             (is_agx2_matmad(op) && contains(op, "matmad8x8."))) && args.size() >= 3 &&
             a0() && a1() && a2()) {
             func_uses_sgm_ = true;
             meta_.uses_subgroups = true;
@@ -9314,11 +9795,11 @@ private:
                                  (a0()->bit_size == 32) || (a1()->bit_size == 32) || (a2()->bit_size == 32) ||
                                  !opts_.allow_fp16;
 
-            // Gather A[my_r, 0..7] using 3 constant-mask shuffle_xor ops per 32b slot.
+            // Gather A[my_r, 0..7] using 3 constant-mask shuffle_xor ops per 32b slot (4x4: A[my_r, 0..3], without the last step).
             nir_def *a_vals[8]{};
             if (a0()->bit_size == 16) {
                 nir_def *ap = nir_pack_32_2x16(&b_, a0());
-                nir_def *ap_x8 = shfl_x(ap, 8u);
+                nir_def *ap_x8 = matmad4 ? ap : shfl_x(ap, 8u);
                 nir_def *alo = nir_bcsel(&b_, b3, ap_x8, ap);
                 nir_def *ahi = nir_bcsel(&b_, b3, ap, ap_x8);
                 nir_def *alo_x1 = shfl_x(alo, 1u);
@@ -9336,7 +9817,7 @@ private:
             } else {
                 for (int comp = 0; comp < 2; ++comp) {
                     nir_def *ac = nir_channel(&b_, a0(), comp);
-                    nir_def *ac_x8 = shfl_x(ac, 8u);
+                    nir_def *ac_x8 = matmad4 ? ac : shfl_x(ac, 8u);
                     nir_def *alo = nir_bcsel(&b_, b3, ac_x8, ac);
                     nir_def *ahi = nir_bcsel(&b_, b3, ac, ac_x8);
                     nir_def *alo_x1 = shfl_x(alo, 1u);
@@ -9364,7 +9845,7 @@ private:
                     nir_bcsel(&b_, b2, bx1, bx1_x4),
                 };
                 for (int k = 0; k < 4; ++k) {
-                    nir_def *px = shfl_x(lo4[k], 16u);
+                    nir_def *px = matmad4 ? lo4[k] : shfl_x(lo4[k], 16u);
                     nir_def *row_lo = nir_bcsel(&b_, b4, px, lo4[k]);
                     nir_def *row_hi = nir_bcsel(&b_, b4, lo4[k], px);
                     b_x[0 + k] = nir_unpack_32_2x16_split_x(&b_, row_lo);
@@ -9388,7 +9869,7 @@ private:
                     };
                     nir_def **dst = (comp == 0) ? b_x : b_y;
                     for (int k = 0; k < 4; ++k) {
-                        nir_def *px = shfl_x(lo4[k], 16u);
+                        nir_def *px = matmad4 ? lo4[k] : shfl_x(lo4[k], 16u);
                         dst[0 + k] = nir_bcsel(&b_, b4, px, lo4[k]);
                         dst[4 + k] = nir_bcsel(&b_, b4, lo4[k], px);
                     }
@@ -9398,12 +9879,12 @@ private:
             auto to_acc = [&](nir_def *v, bool is_bf16) -> nir_def * {
                 if (is_bf16) return bf16_to_f32(v);
                 if (acc_f32 && v->bit_size == 16) return nir_f2f32(&b_, v);
-                if (!acc_f32 && v->bit_size == 32) return nir_f2f16(&b_, v);
+                if (!acc_f32 && v->bit_size == 32) return to_half(v);
                 return v;
             };
             nir_def *acc_x = to_acc(nir_channel(&b_, a2(), 0), c_bf16);
             nir_def *acc_y = to_acc(nir_channel(&b_, a2(), 1), c_bf16);
-            for (int m = 0; m < 8; ++m) {
+            for (int m = 0; m < (matmad4 ? 4 : 8); ++m) {
                 nir_def *am = to_acc(a_vals[m], a_bf16);
                 nir_def *bx = to_acc(b_x[m], b_bf16);
                 nir_def *by = to_acc(b_y[m], b_bf16);
@@ -9414,8 +9895,8 @@ private:
                 acc_x = f32_to_bf16(acc_x);
                 acc_y = f32_to_bf16(acc_y);
             } else if (!d_is_f32 && opts_.allow_fp16 && acc_x->bit_size == 32) {
-                acc_x = nir_f2f16(&b_, acc_x);
-                acc_y = nir_f2f16(&b_, acc_y);
+                acc_x = to_half(acc_x);
+                acc_y = to_half(acc_y);
             }
             out.ssa = nir_vec2(&b_, acc_x, acc_y);
             return true;
@@ -9762,6 +10243,7 @@ private:
                         if (p.null_tex_cond) return p.null_tex_cond;
                         switch (p.kind) {
                             case PtrKind::Invalid:
+                            case PtrKind::PredicatedOff:   // an argument that a function constant switched off
                                 return nir_imm_true(&b_);
                             case PtrKind::Texture:
                                 return nir_imm_bool(&b_, p.is_null_tex);
@@ -9913,7 +10395,9 @@ private:
                         }
                     }
                 }
-                if (!lv.ssa || !rv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "Cmp missing SSA operand");
+                if (!lv.ssa || !rv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, std::string("Cmp missing SSA operand (fn=") + (cur_fn_ ? cur_fn_->name : "?") + ", op=" + std::to_string(inst.opcode) + ", left=" +
+                                                    (lv.is_ptr ? ptr_kind_name(lv.ptr.kind) : lv.is_agg ? "aggregate" : lv.ssa ? "value" : "none") + ", right=" +
+                                                    (rv.is_ptr ? ptr_kind_name(rv.ptr.kind) : rv.is_agg ? "aggregate" : rv.ssa ? "value" : "none") + ")");
                 nir_def *a = lv.ssa, *c = rv.ssa;
                 if (bf16_lowering_enabled() && inst.opcode <= 15u &&
                     (is_bf16_type(lv.type_id) || is_bf16_type(rv.type_id))) {
@@ -10047,6 +10531,8 @@ private:
                     res.ssa = nir_channel(&b_, vv.ssa, static_cast<unsigned>(ic->int_val));
                 } else if (ic && ic->kind == ValueKind::ConstNull) {
                     res.ssa = nir_channel(&b_, vv.ssa, 0);
+                } else if (ic && ic->kind == ValueKind::ConstInt) {
+                    res.ssa = nir_undef(&b_, 1, vv.ssa->bit_size); // past the end: poison, or a matrix element no thread owns
                 } else {
                     res.ssa = nir_vector_extract(&b_, vv.ssa, as_u32(iv.ssa));
                 }
@@ -10061,7 +10547,7 @@ private:
                 const AirConstant *ic = cur_mod_->lookup_constant(&fn, inst.operands[2]);
                 if (ic && (ic->kind == ValueKind::ConstInt || ic->kind == ValueKind::ConstNull)) {
                     const uint32_t lane = (ic->kind == ValueKind::ConstInt) ? static_cast<uint32_t>(ic->int_val) : 0u;
-                    res.ssa = nir_vector_insert_imm(&b_, vv.ssa, ev.ssa, lane);
+                    res.ssa = lane < vv.ssa->num_components ? nir_vector_insert_imm(&b_, vv.ssa, ev.ssa, lane) : vv.ssa;
                 } else {
                     res.ssa = nir_vector_insert(&b_, vv.ssa, ev.ssa, as_u32(iv.ssa));
                 }
@@ -10073,11 +10559,14 @@ private:
                 AirVal v2 = get_val(fn, vals, inst.operands[1]);
                 if (!v1.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "ShuffleVector missing v1");
                 const AirConstant *mc = cur_mod_->lookup_constant(&fn, inst.operands[2]);
-                const uint32_t n1 = v1.ssa->num_components;
+                // A simdgroup matrix is <64 x float> in AIR, but a thread owns only elements 0 and 1 (get_vec_info says 2):
+                // the mask counts 64 elements per operand, and elements 2..63 do not exist in any thread.
+                const uint32_t n1 = is_simdgroup_matrix_type(v1.type_id) ? 64u : v1.ssa->num_components;
                 const uint32_t bs = v1.ssa->bit_size;
-                uint32_t out_n = 1;
-                if (inst.type_id < cur_mod_->types.size() && cur_mod_->types[inst.type_id].kind == TypeKind::Vector) {
-                    out_n = static_cast<uint32_t>(cur_mod_->types[inst.type_id].count);
+                uint32_t out_n = 1, out_bs = 0;
+                bool out_fp = false;
+                if (!get_vec_info(inst.type_id, out_n, out_bs, out_fp) || out_n > 16u) {
+                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "ShuffleVector result has an unsupported vector width");
                 }
                 nir_def *lanes[16];
                 for (uint32_t i = 0; i < out_n && i < 16; ++i) {
@@ -10098,7 +10587,9 @@ private:
                     if (is_undef || idx < 0) {
                         lanes[i] = nir_undef(&b_, 1, bs);
                     } else if (static_cast<uint32_t>(idx) < n1) {
-                        lanes[i] = nir_channel(&b_, v1.ssa, static_cast<unsigned>(idx));
+                        lanes[i] = static_cast<uint32_t>(idx) < v1.ssa->num_components
+                                       ? nir_channel(&b_, v1.ssa, static_cast<unsigned>(idx))
+                                       : nir_undef(&b_, 1, bs);
                     } else if (v2.ssa && static_cast<uint32_t>(idx) - n1 < v2.ssa->num_components) {
                         lanes[i] = nir_channel(&b_, v2.ssa, static_cast<unsigned>(idx) - n1);
                     } else {
@@ -10389,6 +10880,13 @@ private:
                     }
                 }
                 if (callee) {
+                    if (is_patch() && callee->is_declaration && control_points_.cp_fn_val_id != UINT32_MAX &&
+                        callee == cur_mod_->lookup_function(control_points_.cp_fn_val_id)) {
+                        if (cargs.empty() || !cargs[0].ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "control point read without an index");
+                        if (!read_control_point(as_u32(cargs[0].ssa), inst.type_id, res)) return false;
+                        if (inst.value_id != 0) vals[inst.value_id] = std::move(res);
+                        return true;
+                    }
                     if (!callee->is_declaration) {
                         AirVal sub_ret;
                         if (!inline_call_target(*callee_mod, *callee, cargs, inst.type_id, sub_ret, nullptr)) return false;
@@ -12515,7 +13013,7 @@ private:
                         }
                     } else if (inst.kind == InstKind::Call) {
                         const AirFunction *callee = cur_mod_->lookup_function(inst.callee_val_id);
-                        if (callee && starts_with(callee->name, "air.get_null_texture_")) {
+                        if (callee && (starts_with(callee->name, "air.get_null_texture_") || starts_with(callee->name, "air.get_null_depth_"))) {
                             cand.kind = PtrKind::Texture;
                             cand.is_null_tex = true;
                             have_cand = true;
@@ -15652,8 +16150,15 @@ NirBuildOutput lower_air_to_nir(struct ir3_compiler *compiler,
                                 const AirModule &mod,
                                 const AirEntryPointMeta &entry,
                                 const LoweringOptions &opts) {
-    AirToNirLowerer lowerer(compiler, mod, entry, opts);
-    return lowerer.run();
+    LoweringOptions again = opts;
+    for (;;) {
+        AirToNirLowerer lowerer(compiler, mod, entry, again);
+        NirBuildOutput out = lowerer.run();
+        const uint32_t more = lowerer.argbuf_writes() & ~again.argbuf_addr_mask;
+        if (more == 0u || !opts.bindless) return out;
+        if (out.nir) ralloc_free(out.nir);   // with an address instead of the argument buffer(s) it writes
+        again.argbuf_addr_mask |= more;
+    }
 }
 
 #endif // NM_AIR_HAS_MESA

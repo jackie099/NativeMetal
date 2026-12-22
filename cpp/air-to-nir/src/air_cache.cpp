@@ -283,13 +283,6 @@ bool write_all(int fd, const uint8_t *buf, size_t len) {
     return true;
 }
 
-bool fsync_fd(int fd) {
-#ifdef F_FULLFSYNC
-    if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
-#endif
-    return ::fsync(fd) == 0;
-}
-
 bool is_metal_sandbox_cache_dir(const char *cache_dir) {
     return cache_dir && std::strstr(cache_dir, "/com.apple.metal/") != nullptr;
 }
@@ -602,6 +595,7 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
             put_u32(buf, x.v);
         }
     }
+    if (req->stage_in) put_bytes(buf, req->stage_in, sizeof(*req->stage_in));
     put_u8(buf, is_standalone_stitch ? 1u : 0u);
     put_lstr(buf, target_fn);
     put_bytes(buf, payload_hash, 32);
@@ -965,9 +959,12 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
     }
 
     const bool wrote = write_all(fd, file_buf.data(), file_buf.size());
-    const bool synced = wrote && fsync_fd(fd);
+    // WebKit's graphics process may not call fsync or F_FULLFSYNC (its sandbox answers EPERM), and a failed sync used to
+    // throw the shader away, so it was compiled again at every launch. The entry carries a SHA-256 of all its bytes: a file
+    // torn by a crash is a miss, never a wrong shader. So the sync is best effort, and a plain one.
+    if (wrote) (void)::fsync(fd);
     const bool closed = (::close(fd) == 0);
-    if (!synced || !closed) {
+    if (!wrote || !closed) {
         (void)::unlink(tmp_path.c_str());
         return NM_AIR_CACHE_ERR_IO;
     }
@@ -1463,5 +1460,7 @@ NmAirStatus nm_air_compile_cached(NmAirCompiler *compiler,
     }
     return st;
 }
+
+#include "air_request.inc"
 
 } // extern "C"

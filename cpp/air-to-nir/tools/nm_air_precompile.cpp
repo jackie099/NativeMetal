@@ -374,7 +374,7 @@ int main(int argc, char **argv) {
     if (argc < 2) {
         std::fprintf(stderr,
                      "Usage: %s <input.metallib> [--cache-dir <dir>] [--fs-desc-set-1] [--chip a740|a750|0x...]"
-                     " [--fc-manifest <json>]...\n",
+                     " [--fc-manifest <json>]... [--fn <name>]... [--each]\n",
                      argv[0]);
         return 2;
     }
@@ -383,6 +383,8 @@ int main(int argc, char **argv) {
     bool fs_desc_set_1 = false;
     uint32_t chip_id = NM_AIR_CHIP_ADRENO_740;
     std::vector<std::string> manifest_paths;
+    std::set<std::string> only; // --fn: compile only these functions
+    bool each = false;          // --each: one stderr line per function, printed before and after the compile
     for (int i = 2; i < argc; ++i) {
         if (std::strcmp(argv[i], "--cache-dir") == 0 && i + 1 < argc) {
             cache_dir = argv[++i];
@@ -405,6 +407,10 @@ int main(int argc, char **argv) {
             }
         } else if (std::strcmp(argv[i], "--fc-manifest") == 0 && i + 1 < argc) {
             manifest_paths.emplace_back(argv[++i]);
+        } else if (std::strcmp(argv[i], "--fn") == 0 && i + 1 < argc) {
+            only.insert(argv[++i]);
+        } else if (std::strcmp(argv[i], "--each") == 0) {
+            each = true;
         }
     }
     if (manifest_paths.empty()) {
@@ -455,8 +461,8 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    NmAirFuncConstValue default_fcs[64]{};
-    for (uint32_t k = 0; k < 64; ++k) {
+    NmAirFuncConstValue default_fcs[128]{};
+    for (uint32_t k = 0; k < 128; ++k) {
         default_fcs[k].index = k;
         default_fcs[k].type = NM_AIR_FC_UINT32;
         default_fcs[k].size = 16;
@@ -481,7 +487,9 @@ int main(int argc, char **argv) {
             continue;
         }
         fn_stage_by_name[fns[i].name] = fns[i].stage;
+        if (!only.empty() && !only.count(fns[i].name)) continue;
         ++total_entries;
+        if (each) std::fprintf(stderr, "FN %s", fns[i].name);
 
         // Always compile first with func_constant_count=0 so cached entries match real
         // NativeAdrenoMetalV2 runtime keys (`newFunctionWithName:` without FCs)!
@@ -505,7 +513,7 @@ int main(int argc, char **argv) {
             std::memset(&sh, 0, sizeof(sh));
             hit = 0;
             req.func_constants = default_fcs;
-            req.func_constant_count = 64u;
+            req.func_constant_count = 128u;
             st = nm_air_compile(comp, &req, &sh);
             used_synthetic_fc = true;
         }
@@ -526,9 +534,11 @@ int main(int argc, char **argv) {
         } else {
             ++fail;
             std::string e = sh.error_detail_utf8 ? sh.error_detail_utf8 : "<empty>";
+            if (each) std::fprintf(stderr, " %s", e.c_str());
             if (e.size() > 96) e.resize(96);
             err_hist[std::to_string(static_cast<int>(st)) + "|" + e]++;
         }
+        if (each) std::fprintf(stderr, " = %d bytes %zu\n", static_cast<int>(st), sh.ir3_byte_count);
         nm_air_shader_free(&sh);
     }
 

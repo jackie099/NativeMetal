@@ -1321,7 +1321,7 @@ pub fn build_frame2_batch(
             buffer: bos.vtx_tok,
             offset: vtx_offset,
             stride: 40,
-            per_instance: false,
+            per_instance: 0,
         }],
         vec![
             VertexAttributeSpec {
@@ -1459,6 +1459,7 @@ pub fn build_frame2_batch(
             stencil_back_write_mask: 0x00,
             stencil_ref: 0,
             stencil_back_ref: 0,
+            depth_bounds: None,
         })
         .map_err(|e| format!("set_depth_stencil_state(stencil_reset): {e:?}"))?;
 
@@ -1469,7 +1470,7 @@ pub fn build_frame2_batch(
                 buffer: bos.vtx_tok,
                 offset: 17 * 40,
                 stride: 40,
-                per_instance: false,
+                per_instance: 0,
             }],
             vec![
                 VertexAttributeSpec {

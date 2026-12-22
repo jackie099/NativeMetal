@@ -54,4 +54,6 @@ NirBuildOutput lower_air_to_nir(struct ir3_compiler *compiler,
                                 const LoweringOptions &opts);
 #endif
 
+bool build_tess_stages(void *mesa_ir3_compiler, bool quad, NmAirTessStage out[2], char **disasm); // tess_stages.cpp
+
 } // namespace nm::air

@@ -241,6 +241,12 @@ enum class AirArgKind : uint8_t {
     ArgumentBuffer,
     VisibleFunctionTable,
     Imageblock,
+    BarycentricCoord,
+    // post-tessellation vertex functions
+    PatchControlPoints,
+    PatchInput,
+    PositionInPatch,
+    PatchId,
 };
 
 enum class AirInterpMode : uint8_t {
@@ -297,6 +303,9 @@ struct AirArgMeta {
     uint32_t struct_type_info_md_id = 0;
     uint32_t array_type_info_md_id = 0;
     std::vector<AirArgBufField> argbuf_fields;
+    // patch_control_point<T>: the function that reads one, and an attribute for each member of T
+    uint32_t cp_fn_val_id = UINT32_MAX;
+    std::vector<AirArgMeta> cp_fields;
 };
 
 enum class AirOutputKind : uint8_t {
@@ -349,6 +358,8 @@ struct AirEntryPointMeta {
     std::vector<AirArgMeta> inputs;
     uint32_t reqd_workgroup_size[3] = {0, 0, 0};
     uint32_t max_total_threads_per_threadgroup = 0;
+    uint32_t patch_type = 0;           // post-tessellation vertex function: 1 triangle, 2 quad
+    uint32_t patch_control_points = 0; // per patch; 0: not declared
 };
 
 struct AirModule {

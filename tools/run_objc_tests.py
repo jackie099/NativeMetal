@@ -43,6 +43,7 @@ AIR_SOURCES = (
     "air_metadata.cpp",
     "air_to_nir.cpp",
     "ir3_pipeline.cpp",
+    "tess_stages.cpp",
     "air_to_nir_cabi.cpp",
     "air_cache.cpp",
 )
