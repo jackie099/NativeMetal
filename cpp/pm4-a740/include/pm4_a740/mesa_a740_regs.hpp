@@ -44,6 +44,12 @@ struct fd_reg_pair {
 #define __bo_type void *
 #endif
 
+// A pack function is a constant register number and a few shifts, most of them constant too. Out of line it returns the
+// 48 bytes of fd_reg_pair through memory and nothing of that is known at compile time, so always inline them.
+#ifdef __clang__
+#pragma clang attribute push(__attribute__((always_inline)), apply_to = function)
+#endif
+
 #include "adreno_common.xml.h"
 #include "adreno_pm4.xml.h"
 #include "a6xx_enums.xml.h"
@@ -53,6 +59,10 @@ struct fd_reg_pair {
 #include "a6xx-pack.xml.h"
 #include "adreno-pm4-pack.xml.h"
 #include "freedreno_pm4.h"
+
+#ifdef __clang__
+#pragma clang attribute pop
+#endif
 
 #ifdef __GNUC__
 #pragma GCC diagnostic pop

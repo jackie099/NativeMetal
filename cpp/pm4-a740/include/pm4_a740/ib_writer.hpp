@@ -18,6 +18,7 @@
 #include "pm4_a740/profile.hpp"
 #include "pm4_a740/mesa_a740_regs.hpp"
 #include "pm4_a740/pm4_a740_cabi.h"
+#include "pm4_a740/word_buffer.hpp"
 
 #if defined(__GNUC__) || defined(__clang__)
 #define NM_PM4_ALWAYS_INLINE __attribute__((always_inline)) inline
@@ -212,14 +213,20 @@ private:
     uint32_t indexed_ = 0u;       // entries in slots_; 0 while below kLinearMax
 };
 
+// One register write of a CP_CONTEXT_REG_BUNCH. Unlike std::pair, an array of these is not zeroed before it is filled.
+struct RegValue {
+    uint32_t reg;
+    uint32_t value;
+};
+
 struct SegmentedBatch {
     uint32_t chip_id = NM_ADRENO740_CHIP_ID;
-    std::vector<uint32_t> words;
+    WordBuffer words;
     std::vector<NmIbSegmentDesc> segments;
     std::vector<NmResourceToken> bo_refs;
     std::vector<NmRelocEntry> relocs;
     std::vector<NmFenceDependency> fences;
-    std::vector<uint32_t> ib2_words;
+    WordBuffer ib2_words;
     std::vector<NmPm4Ib2Patch> ib2_patches;
 };
 
@@ -227,13 +234,11 @@ class IbWriter {
 public:
     explicit IbWriter(IbLimits limits = IbLimits{});
     IbWriter(IbLimits limits, SegmentedBatch &&recycled, bool present_only = false);
-    void reserve_words(size_t n) {
-        if (n > batch_.words.capacity()) batch_.words.reserve(n);
-    }
+    void reserve_words(size_t n) { batch_.words.reserve(n); }
     // Lightweight reset for a single-segment, preamble-free, reloc-free scratch writer
     // (e.g. PerDrawSdsCtx) so per-draw SDS group recording reuses heap capacity with zero malloc/free.
     void reset_scratch(uint32_t chip_id, uint32_t max_dwords = 512u);
-    [[nodiscard]] const std::vector<uint32_t> &scratch_words() const { return batch_.words; }
+    [[nodiscard]] const WordBuffer &scratch_words() const { return batch_.words; }
 
     // Begin/End pass tracking for Contract 3 unsplittable-pass enforcement.
     NmEmitStatus begin_pass(uint32_t pass_id, bool unsplittable);
@@ -252,7 +257,7 @@ public:
             const uint32_t preamble_ovh = limits_.emit_ib1_preamble ? ib1_preamble_dwords() : 0u;
             const uint32_t post_ovh = post_barrier_reserve_dwords();
             const uint64_t next_bo_dw = segment_bo_dwords(
-                static_cast<uint64_t>(seg.word_count) + worst_case_dwords + post_ovh,
+                static_cast<uint64_t>(open_words()) + worst_case_dwords + post_ovh,
                 static_cast<uint64_t>(current_segment_ib2_dwords_) + ib2_padded_dwords(extra_ib2_dwords));
             if (__builtin_expect(
                     next_bo_dw + preamble_ovh <= limits_.max_dwords_per_ib &&
@@ -344,54 +349,55 @@ public:
         if (__builtin_expect(reg == 0 || reg > 0xFFFFu || count == 0 || count >= 0x7Fu || !values, 0)) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
-        break_sds_coalesce();
-        const NmEmitStatus st = claim_ib1_words(1u + count);
-        if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
-        const size_t need = batch_.words.size() + 1u + static_cast<size_t>(count);
-        if (__builtin_expect(need > batch_.words.capacity(), 0)) {
-            grow_words_slow(need);
-        }
-        batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(reg), static_cast<uint16_t>(count)));
-        batch_.words.insert(batch_.words.end(), values, values + count);
+        uint32_t *const dst = claim_words(1u + count);
+        if (__builtin_expect(!dst, 0)) return claim_error();
+        dst[0] = pm4_pkt4_hdr(static_cast<uint16_t>(reg), static_cast<uint16_t>(count));
+        std::memcpy(dst + 1, values, count * sizeof(uint32_t));
         return NM_EMIT_OK;
     }
     NM_PM4_ALWAYS_INLINE NmEmitStatus emit_reg32(struct fd_reg_pair reg) {
         if (__builtin_expect(reg.reg == 0 || reg.reg > 0xFFFFu, 0)) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
-        break_sds_coalesce();
-        const NmEmitStatus st = claim_ib1_words(2u);
-        if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
-        const size_t need = batch_.words.size() + 2u;
-        if (__builtin_expect(need > batch_.words.capacity(), 0)) {
-            grow_words_slow(need);
+        uint32_t *const dst = claim_words(2u);
+        if (__builtin_expect(!dst, 0)) return claim_error();
+        dst[0] = pm4_pkt4_hdr(static_cast<uint16_t>(reg.reg), 1u);
+        dst[1] = static_cast<uint32_t>(reg.value & 0xFFFFFFFFu);
+        return NM_EMIT_OK;
+    }
+    // One emit_reg32() per argument, but checked and claimed together. Pass the packed registers directly: collected in an
+    // array first, they go through memory and their numbers are no longer known at compile time.
+    template <typename... Regs>
+    NM_PM4_ALWAYS_INLINE NmEmitStatus emit_regs32(const Regs &...regs) {
+        static_assert((std::is_same_v<Regs, fd_reg_pair> && ...));
+        const bool valid = ((regs.reg != 0u && regs.reg <= 0xFFFFu) && ...);
+        uint32_t *dst = __builtin_expect(valid, 1) ? claim_words(2u * sizeof...(regs)) : nullptr;
+        if (__builtin_expect(!dst, 0)) {
+            // Fails like the single calls do, behind the same registers.
+            NmEmitStatus st = NM_EMIT_OK;
+            (void)(((st = emit_reg32(regs)) == NM_EMIT_OK) && ...);
+            return st;
         }
-        batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(reg.reg), 1u));
-        batch_.words.push_back(static_cast<uint32_t>(reg.value & 0xFFFFFFFFu));
+        ((dst[0] = pm4_pkt4_hdr(static_cast<uint16_t>(regs.reg), 1u),
+          dst[1] = static_cast<uint32_t>(regs.value & 0xFFFFFFFFu), dst += 2), ...);
         return NM_EMIT_OK;
     }
     NM_PM4_ALWAYS_INLINE NmEmitStatus emit_reg64(struct fd_reg_pair reg_lo, uint64_t value) {
         if (__builtin_expect(reg_lo.reg == 0 || reg_lo.reg > 0xFFFFu, 0)) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
-        break_sds_coalesce();
         const uint64_t combined = value | reg_lo.value;
-        const NmEmitStatus st = claim_ib1_words(3u);
-        if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
-        const size_t need = batch_.words.size() + 3u;
-        if (__builtin_expect(need > batch_.words.capacity(), 0)) {
-            grow_words_slow(need);
-        }
-        batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(reg_lo.reg), 2u));
-        batch_.words.push_back(static_cast<uint32_t>(combined & 0xFFFFFFFFu));
-        batch_.words.push_back(static_cast<uint32_t>((combined >> 32) & 0xFFFFFFFFu));
+        uint32_t *const dst = claim_words(3u);
+        if (__builtin_expect(!dst, 0)) return claim_error();
+        dst[0] = pm4_pkt4_hdr(static_cast<uint16_t>(reg_lo.reg), 2u);
+        dst[1] = static_cast<uint32_t>(combined & 0xFFFFFFFFu);
+        dst[2] = static_cast<uint32_t>((combined >> 32) & 0xFFFFFFFFu);
         return NM_EMIT_OK;
     }
     NM_PM4_ALWAYS_INLINE NmEmitStatus emit_pkt7(enum adreno_pm4_type3_packets opcode, const uint32_t *payload, uint32_t count) {
         if (__builtin_expect(count > 0x3FFFu || (count > 0u && !payload), 0)) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
-        break_sds_coalesce();
         // Guard (f): invalidate SYSMEM fast-chain state on any non-RM6_DIRECT_RENDER marker,
         // compute dispatch, blit, IB2 call, mode switch, or resolve event.
         switch (opcode) {
@@ -553,19 +559,15 @@ public:
                     break;
             }
         }
-        const NmEmitStatus st = claim_ib1_words(1u + count);
-        if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
-        const size_t need = batch_.words.size() + 1u + static_cast<size_t>(count);
-        if (__builtin_expect(need > batch_.words.capacity(), 0)) {
-            grow_words_slow(need);
-        }
-        batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(opcode), static_cast<uint16_t>(count)));
-        if (count > 0u) batch_.words.insert(batch_.words.end(), payload, payload + count);
+        uint32_t *const dst = claim_words(1u + count);
+        if (__builtin_expect(!dst, 0)) return claim_error();
+        dst[0] = pm4_pkt7_hdr(static_cast<uint8_t>(opcode), static_cast<uint16_t>(count));
+        if (count > 0u) std::memcpy(dst + 1, payload, count * sizeof(uint32_t));
         last_pkt_was_wfi_ = (opcode == CP_WAIT_FOR_IDLE && count == 0u);
         return NM_EMIT_OK;
     }
-    NmEmitStatus emit_context_reg_bunch(const std::pair<uint32_t, uint32_t> *reg_vals, size_t count);
-    NmEmitStatus emit_context_reg_bunch(const std::vector<std::pair<uint32_t, uint32_t>> &reg_vals);
+    NmEmitStatus emit_context_reg_bunch(const RegValue *reg_vals, size_t count);
+    NmEmitStatus emit_context_reg_bunch(const std::vector<RegValue> &reg_vals);
     NM_PM4_ALWAYS_INLINE NmEmitStatus emit_raw_words(const uint32_t *words, uint32_t count) {
         if (__builtin_expect(count == 0u, 0)) {
             return NM_EMIT_OK;
@@ -573,7 +575,6 @@ public:
         if (__builtin_expect(!words, 0)) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
-        break_sds_coalesce();
         reset_barrier_state();
         sysmem_mrt_dirty_mask_ = 0xFFu;
         invalidate_sysmem_fast_chain();
@@ -584,9 +585,9 @@ public:
         } else {
             dirty_domains_ = NM_DIRTY_ALL;
         }
-        const NmEmitStatus st = claim_ib1_words(count);
-        if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
-        append_claimed_words(words, count);
+        uint32_t *const dst = claim_words(count);
+        if (__builtin_expect(!dst, 0)) return claim_error();
+        std::memcpy(dst, words, count * sizeof(uint32_t));
         return NM_EMIT_OK;
     }
 
@@ -738,42 +739,33 @@ private:
     NmEmitStatus emit_a725_startup();
     NmEmitStatus open_segment(bool is_continuation);
     NmEmitStatus close_current_segment(bool emit_post_barrier, bool is_final_segment = false);
-    NM_PM4_NOINLINE void grow_words_slow(size_t needed) {
-        size_t cap = batch_.words.capacity();
-        size_t next = cap ? (cap * 2u) : 4096u;
-        while (next < needed) next *= 2u;
-        batch_.words.reserve(next);
+    // IB1 words of the open segment. Its `word_count` is filled in when the segment is closed.
+    [[nodiscard]] uint32_t open_words() const {
+        return static_cast<uint32_t>(batch_.words.size()) - batch_.segments.back().word_offset;
     }
-    NM_PM4_ALWAYS_INLINE uint32_t *alloc_words(uint32_t count) {
-        const size_t base = batch_.words.size();
-        const size_t need = base + static_cast<size_t>(count);
-        if (__builtin_expect(need > batch_.words.capacity(), 0)) {
-            grow_words_slow(need);
-        }
-        batch_.words.resize(need);
-        return batch_.words.data() + base;
+    // Whether the open segment, its budget and the buffer have room for `count` more words. The
+    // buffer grows as needed. Its has_room() covers all three, so the usual case is one comparison.
+    [[nodiscard]] NM_PM4_ALWAYS_INLINE bool has_room(uint32_t count) {
+        return __builtin_expect(batch_.words.has_room(count), 1) || make_room(count);
     }
-    NM_PM4_ALWAYS_INLINE NmEmitStatus claim_ib1_words(uint32_t count) {
-        if (__builtin_expect(!segment_open_ || batch_.segments.empty(), 0)) {
-            return NM_EMIT_ERR_INVALID_ARGUMENT;
+    // Adds `count` words, all of which the caller must write; null if there is no room, then
+    // claim_error() says why. Words added here also end an open CP_SET_DRAW_STATE packet, because
+    // emit_sds_entry() extends one only at the end of the buffer.
+    [[nodiscard]] NM_PM4_ALWAYS_INLINE uint32_t *claim_words(uint32_t count) {
+        if (__builtin_expect(!has_room(count), 0)) {
+            break_sds_coalesce();
+            return nullptr;
         }
-        auto &seg = batch_.segments.back();
-        const uint64_t next_bo = segment_bo_dwords(static_cast<uint64_t>(seg.word_count) + count,
-                                                   current_segment_ib2_dwords_);
-        if (__builtin_expect(next_bo > limits_.max_dwords_per_ib, 0)) {
-            return NM_EMIT_ERR_OUT_OF_CAPACITY;
-        }
-        seg.word_count += count;
         last_pkt_was_wfi_ = false;
-        return NM_EMIT_OK;
+        return batch_.words.take(count);
     }
-    NM_PM4_ALWAYS_INLINE void append_claimed_words(const uint32_t *words, uint32_t count) {
-        const size_t need = batch_.words.size() + static_cast<size_t>(count);
-        if (__builtin_expect(need > batch_.words.capacity(), 0)) {
-            grow_words_slow(need);
-        }
-        batch_.words.insert(batch_.words.end(), words, words + count);
+    [[nodiscard]] NmEmitStatus claim_error() const {
+        return segment_open_ ? NM_EMIT_ERR_OUT_OF_CAPACITY : NM_EMIT_ERR_INVALID_ARGUMENT;
     }
+    NM_PM4_NOINLINE bool make_room(uint32_t count);
+    // Tells the buffer what the open segment may still take. Must follow every change of the
+    // segment or of its IB2 size; the buffer itself forgets its room when it is moved or grows.
+    void update_room();
     NmEmitStatus emit_sds_entry(uint32_t group_id, const uint32_t entry[3]);
     void reset_barrier_state() {
         barrier_uche_flushed_ = false;

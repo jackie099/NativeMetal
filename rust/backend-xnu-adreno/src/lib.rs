@@ -495,6 +495,10 @@ pub fn clean_dcache_range_unlocked(ptr: usize, len: usize) {
     }
 }
 
+/// `import_cleans`: mapped for reading; written by the GPU, never mapped for reading again.
+const IMPORT_READ_ONLY: u32 = u32::MAX;
+const IMPORT_WRITTEN: u32 = u32::MAX - 1;
+
 pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     transport: T,
     params: NativeAdrenoAbiParams,
@@ -509,6 +513,8 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     /// Compact set of currently live imported BO token IDs (IOSurface / HostImport), allowing
     /// commit-time `scoped_imports` collection to skip 99%+ of GPU-owned BOs in O(1).
     imported_ids: metal_plan::FxHashSet<u64>,
+    /// Imports that need cleaning: how often they were cleaned, `IMPORT_READ_ONLY` once they are mapped so that they do not.
+    import_cleans: metal_plan::FxHashMap<u64, u32>,
     /// L1-resident inline mirror of `imported_ids` when `len <= 8` (typical: 3 swapchain IOSurfaces),
     /// turning 1,300+ per-submit `FxHashSet` probes into a 3-compare register loop.
     imported_inline: [u64; 8],
@@ -688,6 +694,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             last_suspends: st.suspends,
             bos: metal_plan::FxHashMap::default(),
             imported_ids: metal_plan::FxHashSet::default(),
+            import_cleans: metal_plan::FxHashMap::default(),
             imported_inline: [0u64; 8],
             imported_inline_len: 0,
             imported_inline_valid: true,
@@ -766,6 +773,114 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             }
         }
         Ok(None)
+    }
+
+    /// `NM_V2_COHERENT_NO_COPY=0`: import writable memory the way the compositor has to, to test its path in another process.
+    fn no_copy_coherent() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var("NM_V2_COHERENT_NO_COPY").as_deref() != Ok("0"))
+    }
+
+    /// The kernel gives the compositor no writable coherent import, because the display does not snoop. Most of its imports are pictures
+    /// of clients that the GPU only reads, and every frame cleaned each of them whole. Such an import is mapped again at its address,
+    /// read-only and coherent, which needs no clean at all. Asked before a clean: is it worth a try? Small ones pay for the call only
+    /// after some frames.
+    pub fn import_wants_reading(&mut self, token: NmResourceToken) -> bool {
+        const WORTH_IT_BYTES: u64 = 1 << 20;
+        const MOST_TRIES: u32 = 256;
+        if token.kind != native_metal_schema::ResourceKind::Buffer as u16 || !self.owned_is_coherent() {
+            return false;
+        }
+        let Some(bo) = self.bos.get(&token.id).filter(|b| {
+            b.token == token
+                && b.is_imported
+                && b.as_generation == self.address_space_generation
+                && b.descriptor.visibility.coherency_mode == CoherencyMode::HostImportExplicitMaint as u32
+        }) else {
+            return false;
+        };
+        let worth = (WORTH_IT_BYTES / bo.size_bytes.max(1)).max(1) as u32;
+        let cleans = self.import_cleans.entry(token.id).or_insert(0);
+        if *cleans >= worth + MOST_TRIES {
+            return false;
+        }
+        *cleans += 1;
+        *cleans >= worth
+    }
+
+    /// The GPU writes into it: never mapped for reading.
+    pub fn keep_import_writable(&mut self, token: NmResourceToken) {
+        self.import_cleans.insert(token.id, IMPORT_WRITTEN);
+    }
+
+    /// `Ok(true)`: it is mapped for reading now. No submission that uses the import may be running.
+    pub fn map_import_for_reading(&mut self, token: NmResourceToken) -> Result<bool, XnuAdrenoError> {
+        self.remap_import(token, map_perm::READ)
+    }
+
+    /// Is any import mapped for reading (`None`), or this one?
+    pub fn import_mapped_for_reading(&self, token: Option<NmResourceToken>) -> bool {
+        match token {
+            Some(t) => self.import_cleans.get(&t.id) == Some(&IMPORT_READ_ONLY),
+            None => self.import_cleans.values().any(|&c| c == IMPORT_READ_ONLY),
+        }
+    }
+
+    /// The GPU is about to write into an import: from now on it is writable, and cleaned. No submission that uses it may be running.
+    pub fn map_import_for_writing(&mut self, token: NmResourceToken) -> Result<(), XnuAdrenoError> {
+        if !self.import_mapped_for_reading(Some(token)) {
+            return Ok(());
+        }
+        for _ in 0..200 {
+            if self.remap_import(token, map_perm::READ | map_perm::WRITE)? {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_micros(500));
+        }
+        Err(XnuAdrenoError::InvalidArgument("an import mapped for reading is still in use"))
+    }
+
+    /// `Ok(false)`: a job still holds the mapping, or the kernel keeps the old one.
+    fn remap_import(&mut self, token: NmResourceToken, permissions: u32) -> Result<bool, XnuAdrenoError> {
+        let Some(bo) = self.bos.get(&token.id) else {
+            return Err(XnuAdrenoError::InvalidBoHandle);
+        };
+        let map_req = NativeAdrenoAbiBoMap {
+            handle: bo.handle,
+            iova: bo.iova,
+            permissions,
+            writeback: 0,
+            shareability: map_perm::SHARE_OUTER,
+            reserved: 0,
+        };
+        let mut map_rep = NativeAdrenoAbiBoMapReply::default();
+        const K_IORETURN_NOT_ATTACHED: i32 = 0xe000_02d9u32 as i32;
+        match self
+            .transport
+            .call_tunnel(method::BO_MAP, as_bytes(&map_req), as_bytes_mut(&mut map_rep))
+        {
+            Ok(_) => {}
+            // The address holds nothing any more: no submission may use it.
+            Err(e @ XnuAdrenoError::IoKitError { status: K_IORETURN_NOT_ATTACHED, .. }) => return Err(e),
+            Err(_) => return Ok(false),
+        }
+        let read_only = permissions & map_perm::WRITE == 0;
+        let maintenance =
+            visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU;
+        if let Some(bo) = self.bos.get_mut(&token.id) {
+            let v = &mut bo.descriptor.visibility;
+            v.gpu_access_mask = permissions;
+            if read_only {
+                v.coherency_mode = CoherencyMode::OwnedCoherent as u32;
+                v.capability_flags &= !maintenance;
+            } else {
+                v.coherency_mode = CoherencyMode::HostImportExplicitMaint as u32;
+                v.capability_flags |= maintenance;
+            }
+        }
+        self.import_cleans
+            .insert(token.id, if read_only { IMPORT_READ_ONLY } else { IMPORT_WRITTEN });
+        Ok(true)
     }
 
     #[inline]
@@ -2165,7 +2280,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             req.kind == native_metal_schema::ResourceKind::ExternalIoSurface as u16;
         let want_rw_coherent_import = !want_gpu_ro
             && self.owned_is_coherent()
-            && (req.kind == native_metal_schema::ResourceKind::Buffer as u16
+            && ((req.kind == native_metal_schema::ResourceKind::Buffer as u16 && Self::no_copy_coherent())
                 || (is_iosurface_import && self.import_rw_coherent_supported()));
         Ok(PreparedHostImport {
             req: *req,
@@ -2548,6 +2663,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         // failed kernel free quarantines the VA range and retains the handle for retry.
         free_res?;
         self.bos.remove(&token.id);
+        self.import_cleans.remove(&token.id);
         if self.imported_ids.remove(&token.id) {
             self.refresh_imported_inline();
         }
@@ -2708,6 +2824,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             (bo.handle, bo.cpu_token, bo.cpu_ptr, bo.iova, bo.size_bytes)
         };
         self.bos.remove(&token.id);
+        self.import_cleans.remove(&token.id);
         if self.imported_ids.remove(&token.id) {
             self.refresh_imported_inline();
         }
@@ -5504,7 +5621,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         let want_rw_coherent_import = is_imported
             && !want_gpu_ro
             && self.owned_is_coherent()
-            && (req.kind == native_metal_schema::ResourceKind::Buffer as u16
+            && ((req.kind == native_metal_schema::ResourceKind::Buffer as u16 && Self::no_copy_coherent())
                 || (is_iosurface_import && self.import_rw_coherent_supported()));
         let owned_coherent_req = !is_imported && coherency == CoherencyMode::OwnedCoherent;
         let writeback = u32::from(owned_coherent_req || want_rw_coherent_import);
@@ -5925,6 +6042,71 @@ mod tests {
         b.retry_quarantined_raw_bos();
         assert_eq!(b.transport().live_bo_count(), bos);
         assert_eq!(b.free_iova_bytes(), free);
+    }
+
+    #[test]
+    fn import_that_the_gpu_only_reads_is_mapped_coherent_until_it_writes() {
+        let mut backend = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
+        #[repr(align(4096))]
+        struct AlignedPage([u8; 1 << 19]);
+        let mut page = Box::new(AlignedPage([0u8; 1 << 19]));
+        let imp = backend
+            .allocate_or_import(&ResourceAllocRequest {
+                kind: ResourceKind::Buffer as u16,
+                size_bytes: 1 << 19,
+                align_bytes: 4096,
+                layout: ImageLayout::Linear as u16,
+                pixel_format: PixelFormat::None as u16,
+                width: 1 << 19,
+                height: 1,
+                stride_bytes: 1 << 19,
+                visibility: NmVisibilityContract {
+                    coherency_mode: CoherencyMode::HostImportExplicitMaint as u32,
+                    cpu_access_mask: 3,
+                    gpu_access_mask: 3,
+                    capability_flags: 0,
+                },
+                external_handle: Some(page.0.as_mut_ptr() as u64),
+            })
+            .unwrap()
+            .token;
+        // The kernel gives WindowServer no writable coherent import.
+        let v = &mut backend.bos.get_mut(&imp.id).unwrap().descriptor.visibility;
+        v.coherency_mode = CoherencyMode::HostImportExplicitMaint as u32;
+        v.capability_flags |= visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU;
+        let iova = backend.bos[&imp.id].iova;
+        let needs_clean =
+            |b: &XnuAdrenoBackend<MockXnuTransport>| b.prepare_gpu_visible_range(imp, 0, u64::MAX).unwrap().is_some();
+
+        // Half a megabyte: the first clean is cheaper than the call.
+        assert!(!backend.import_wants_reading(imp));
+        assert!(needs_clean(&backend));
+        // The kernel cannot do it now: the old mapping stays, and so does the clean.
+        assert!(backend.import_wants_reading(imp));
+        backend.transport_mut().fail_method = Some(method::BO_MAP);
+        assert_eq!(backend.map_import_for_reading(imp), Ok(false));
+        backend.transport_mut().fail_method = None;
+        assert!(needs_clean(&backend) && !backend.import_mapped_for_reading(None));
+        // No clean any more, the same address, read-only; not asked again.
+        assert!(backend.import_wants_reading(imp));
+        assert_eq!(backend.map_import_for_reading(imp), Ok(true));
+        assert!(!needs_clean(&backend) && backend.import_mapped_for_reading(None) && backend.import_mapped_for_reading(Some(imp)));
+        let bo = &backend.bos[&imp.id];
+        assert_eq!((bo.iova, bo.descriptor.visibility.gpu_access_mask), (iova, map_perm::READ));
+        assert_eq!(bo.descriptor.visibility.coherency_mode, CoherencyMode::OwnedCoherent as u32);
+        assert!(!backend.import_wants_reading(imp));
+        // A write maps it writable again, for good, and only once.
+        backend.map_import_for_writing(imp).unwrap();
+        assert!(needs_clean(&backend) && !backend.import_mapped_for_reading(None));
+        for _ in 0..3 {
+            assert!(!backend.import_wants_reading(imp));
+        }
+        assert_eq!(backend.import_cleans[&imp.id], IMPORT_WRITTEN);
+        backend.transport_mut().fail_method = Some(method::BO_MAP);
+        backend.map_import_for_writing(imp).unwrap();
+        backend.transport_mut().fail_method = None;
+        backend.free_bo(imp).unwrap();
+        assert!(backend.import_cleans.is_empty());
     }
 
     #[test]

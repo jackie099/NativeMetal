@@ -1867,7 +1867,7 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
     const auto array_sz = GRAS_CL_ARRAY_SIZE(A7XX, .gras_cl_array_size = arr_sz);
 
     // Emit PKT4-only renderpass control registers via PKT4 (matching golden A740 Turnip 100%).
-    const struct fd_reg_pair rp_pkt4[] = {
+    st = writer.emit_regs32(
         rb_render,
         gras_render_init,
         sp_render_init,
@@ -1877,15 +1877,11 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
         rb_mrt_cntl,
         rb_out_mask,
         rb_z_plane,
-        gras_z_plane,
-    };
-    for (const auto &r : rp_pkt4) {
-        st = writer.emit_reg32(r);
-        if (st != NM_EMIT_OK) return st;
-    }
+        gras_z_plane);
+    if (st != NM_EMIT_OK) return st;
 
     // Emit strictly CRB-proven MSAA/dither/MRT-buffer regs via CP_CONTEXT_REG_BUNCH (stack buffer, zero heap alloc).
-    std::pair<uint32_t, uint32_t> bunch[100];
+    RegValue bunch[100];
     size_t bunch_n = 0;
     auto push_bunch = [&](uint32_t reg, uint32_t val) { bunch[bunch_n++] = {reg, val}; };
     push_bunch(gras_ras_msaa.reg, static_cast<uint32_t>(gras_ras_msaa.value));
@@ -2468,7 +2464,7 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
 
     const auto rb_wo = A6XX_RB_WINDOW_OFFSET(.x = 0, .y = 0);
     const auto tpl_wo = A6XX_TPL1_WINDOW_OFFSET(.x = 0, .y = 0);
-    const std::pair<uint32_t, uint32_t> bin_wo[2] = {
+    const RegValue bin_wo[2] = {
         {rb_wo.reg, static_cast<uint32_t>(rb_wo.value)},
         {tpl_wo.reg, static_cast<uint32_t>(tpl_wo.value)},
     };
@@ -2741,7 +2737,7 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
     }
 
     // tu6_emit_window_offset (tu_cmd_buffer.cc:1150-1158): 5-reg CRB for window offsets only.
-    const std::pair<uint32_t, uint32_t> win_offsets[5] = {
+    const RegValue win_offsets[5] = {
         {rb_wo.reg, static_cast<uint32_t>(rb_wo.value)},
         {rbr_wo.reg, static_cast<uint32_t>(rbr_wo.value)},
         {sp_wo.reg, static_cast<uint32_t>(sp_wo.value)},
@@ -3681,7 +3677,7 @@ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
     st = writer.emit_reg32(res_cntl3_sys);
     if (st != NM_EMIT_OK) return st;
 
-    const std::pair<uint32_t, uint32_t> restore_wo[5] = {
+    const RegValue restore_wo[5] = {
         {rb_wo.reg, static_cast<uint32_t>(rb_wo.value)},
         {rbr_wo.reg, static_cast<uint32_t>(rbr_wo.value)},
         {sp_wo.reg, static_cast<uint32_t>(sp_wo.value)},

@@ -647,6 +647,8 @@ pub struct CommandPlan {
     max_ib_dwords: u32,
     max_ib_bo_refs: u32,
     max_ib_relocs: u32,
+    /// The emitter writes the draws of a tiled pass once and calls them for every tile (`NM_PM4_EMIT_FLAG_GMEM_IB2`).
+    gmem_body_shared: bool,
     chip_id: u32,
     committed: bool,
 }
@@ -742,6 +744,7 @@ impl CommandPlan {
             max_ib_dwords: 16384,
             max_ib_bo_refs: 256,
             max_ib_relocs: 1024,
+            gmem_body_shared: false,
             chip_id: native_metal_schema::ADRENO740_CHIP_ID,
             committed: false,
         }
@@ -774,6 +777,7 @@ impl CommandPlan {
             max_ib_dwords: 16384,
             max_ib_bo_refs: 256,
             max_ib_relocs: 1024,
+            gmem_body_shared: false,
             chip_id: native_metal_schema::ADRENO740_CHIP_ID,
             committed: false,
         }
@@ -927,6 +931,11 @@ impl CommandPlan {
         self.max_ib_dwords = max_dwords;
         self.max_ib_bo_refs = max_bo_refs;
         self.max_ib_relocs = max_relocs;
+    }
+
+    /// Tell the planner that the emitter writes the draws of a tiled pass once instead of once per tile.
+    pub fn set_gmem_body_shared(&mut self, shared: bool) {
+        self.gmem_body_shared = shared;
     }
 
     /// Number of planned ops currently recorded in this batch (used for CB coalescing budgets).
@@ -4429,6 +4438,8 @@ impl CommandPlan {
         // dimensions, and sampleCount when P1 STOREs and P2 LOADs with zero intervening hazards,
         // shader/blit/external reads, or cross-queue events. Inserts exact Metal default state
         // resets at every fusion seam so zero dynamic state leaks from P1 into P2.
+        // A results buffer has no effect on a pass that never switches counting on.
+        drop_unused_pass_visibility(&self.ops, &mut self.pass_visibility);
         if allow_gmem_batch {
             telemetry.gmem_fused_pass_count = fuse_legal_intra_cb_gmem_passes(
                 &mut self.ops,
@@ -4441,11 +4452,13 @@ impl CommandPlan {
                 pass_ds_read_only.as_slice(),
                 &mut self.pass_use_resources,
                 pass_draw_counts,
-                &self.pass_visibility,
+                &mut self.pass_visibility,
+                self.oq_scratch.map_or(0, |(_, _, bytes)| bytes),
                 &self.pass_separate_stencil,
                 self.max_ib_dwords,
                 self.max_ib_bo_refs,
                 self.max_ib_relocs,
+                self.gmem_body_shared,
             );
         }
         let validate_ubwc_usage = |desc: &NmResourceDescriptor, samples: u32| -> Result<(), PlanError> {
@@ -9457,6 +9470,9 @@ pub struct PreparedInProcessBatch {
     pub ubwc_flags_initialized: Vec<u64>,
 }
 
+/// `NM_LINK_FLAG_FS_NO_SIDE_EFFECTS` of `NmRenderPipelineLinkageExtPayload::flags`.
+pub(crate) const LINK_FLAG_FS_NO_SIDE_EFFECTS: u32 = 1 << 10;
+
 const PASS_FLAG_SELF_FEEDBACK: u8 = 1 << 0;
 const PASS_FLAG_UAV_WRITES: u8 = 1 << 1;
 const PASS_FLAG_MIDPASS_BARRIER: u8 = 1 << 2;
@@ -10200,12 +10216,15 @@ fn eval_gmem_eligible_for_fusion(
             false
         };
         let needs_io = depth_needs_io || stencil_needs_io;
-        if has_stencil
-            && needs_io
-            && (rdesc.layout != ImageLayout::Tiled6_3 as u16
-                || crate::layout::validate_tiled63_surface(&rdesc, samples).is_none())
-        {
-            return None;
+        if has_stencil && needs_io {
+            let ubwc_ok = !is_s8_only
+                && rdesc.layout == ImageLayout::Ubwc4 as u16
+                && crate::layout::validate_ubwc4_surface(&rdesc, samples).is_some();
+            let tiled63_ok = rdesc.layout == ImageLayout::Tiled6_3 as u16
+                && crate::layout::validate_tiled63_surface(&rdesc, samples).is_some();
+            if !ubwc_ok && !tiled63_ok {
+                return None;
+            }
         }
         gmem_checks.push(PassGmemAttachment {
             desc: rdesc,
@@ -10539,6 +10558,55 @@ fn pass_has_sync_or_non_render_op(ops: &[PlannedOp]) -> bool {
     })
 }
 
+/// Where the `MTLFence` operations of a render pass sit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PassFences {
+    /// No synchronization inside the pass.
+    None,
+    /// Only waits before the first draw and updates after the last one.
+    Outer { waits: bool, updates: bool },
+    /// Anything else: a fence between draws, a barrier, an event or a timestamp.
+    Inner,
+}
+
+fn pass_fences(ops: &[PlannedOp]) -> PassFences {
+    let (mut waits, mut updates, mut drawn) = (false, false, false);
+    for op in ops {
+        match op {
+            PlannedOp::FenceSync { is_signal: true, .. } => updates = true,
+            PlannedOp::FenceSync { is_signal: false, .. } if !drawn => waits = true,
+            _ if is_draw_op(op) && !updates => drawn = true,
+            _ if is_draw_op(op) || pass_has_sync_or_non_render_op(core::slice::from_ref(op)) => return PassFences::Inner,
+            _ => {}
+        }
+    }
+    if waits || updates { PassFences::Outer { waits, updates } } else { PassFences::None }
+}
+
+/// Every pipeline of the pass has a fragment shader that is known not to write memory. The planner sees the writes
+/// an app declares; a fence can also order writes it does not see (argument buffers of a residency set).
+fn pass_fragments_write_no_memory(ops: &[PlannedOp], arenas: &PlanArenas) -> bool {
+    ops.iter().all(|op| match op {
+        PlannedOp::BindRenderPipeline { pipeline } => match &arenas.render_pipelines[*pipeline as usize] {
+            PlannedRenderPipelineEntry::Inline(idx) => &arenas.inline_render_pipelines[*idx as usize].linkage_ext,
+            PlannedRenderPipelineEntry::Cached { prebuilt, .. } => &prebuilt.linkage_ext,
+        }
+        .as_ref()
+        .is_some_and(|l| (l.flags & LINK_FLAG_FS_NO_SIDE_EFFECTS) != 0),
+        _ => true,
+    })
+}
+
+fn same_fence_sync(a: &PlannedOp, b: &PlannedOp) -> bool {
+    match (a, b) {
+        (
+            PlannedOp::FenceSync { is_signal: s1, src_stages: a1, dst_stages: b1, res_hints: h1 },
+            PlannedOp::FenceSync { is_signal: s2, src_stages: a2, dst_stages: b2, res_hints: h2 },
+        ) => (s1, a1, b1, h1) == (s2, a2, b2, h2),
+        _ => false,
+    }
+}
+
 /// `#250.3A`: Seam reset restores viewport 0 only; decline chaining after any pass that
 /// programs viewports `1..15` (`SetViewportsScissors` with `len > 1` or `viewport_index != 0`).
 fn pass_uses_multi_viewport(ops: &[PlannedOp], arenas: &PlanArenas) -> bool {
@@ -10629,6 +10697,7 @@ fn estimate_fused_gmem_ib_budget(
     pass_use_resources: &BTreeMap<u32, Vec<(NmResourceToken, u32)>>,
     bin_w: u32,
     bin_h: u32,
+    body_shared: bool,
     bos: &mut crate::FxHashSet<u64>,
 ) -> (u64, u64, usize, u32) {
     // Fixed emit_gmem_tile_begin (35) + emit_gmem_tile_end_mrt (12) = 47 dwords (+17 headroom).
@@ -10853,11 +10922,14 @@ fn estimate_fused_gmem_ib_budget(
         + (if reset_bias { 10u64 } else { 0 })
         + (if any_vp && !vp0_before_first_draw { 30u64 } else { 0 })
         + (if reset_prefetch { 2u64 } else { 0 });
-    let per_tile = tile_ctrl_words.saturating_add(body_words);
+    // A shared body is written at most three times (tiles, visibility binning, per-draw state) and called with 4 dwords per tile.
+    let shared = body_shared && total_tiles > 1 && body_words <= 0xF_FFFF;
+    let per_tile = tile_ctrl_words.saturating_add(if shared { 12 } else { body_words });
     // 640 (preamble incl. full dynamic reset) + tiles * per_tile + (tiles-1) * tile_reset + 134 (epilogue/restore)
     let total_dwords = 640u64
         .saturating_add(total_tiles.saturating_mul(per_tile))
         .saturating_add(total_tiles.saturating_sub(1).saturating_mul(tile_reset_words))
+        .saturating_add(if shared { body_words.saturating_mul(3) } else { 0 })
         .saturating_add(134u64);
     (body_words, total_dwords, bos.len(), relocs)
 }
@@ -10875,6 +10947,38 @@ fn pass_visibility_for(
         .iter()
         .find(|&&(pid, _, _)| pid == pass_id)
         .map(|&(_, tok, ty)| (tok, ty))
+}
+
+/// The offsets a pass counts visible samples into, and whether counting is still on when it ends.
+fn pass_visibility_offsets(ops: &[PlannedOp]) -> (Vec<u64>, bool) {
+    let (mut offsets, mut counting) = (Vec::new(), false);
+    for op in ops {
+        if let PlannedOp::SetVisibilityResult { mode, offset } = op {
+            counting = *mode != VisibilityResultMode::Disabled;
+            if counting && !offsets.contains(offset) {
+                offsets.push(*offset);
+            }
+        }
+    }
+    (offsets, counting)
+}
+
+fn drop_unused_pass_visibility(ops: &[PlannedOp], pass_visibility: &mut Vec<(u32, NmResourceToken, VisibilityResultType)>) {
+    if pass_visibility.is_empty() {
+        return;
+    }
+    let mut used: Vec<u32> = Vec::new();
+    let mut pass = 0;
+    for op in ops {
+        match op {
+            PlannedOp::BeginPass { pass_id, .. } => pass = *pass_id,
+            PlannedOp::SetVisibilityResult { mode, .. } if *mode != VisibilityResultMode::Disabled && used.last() != Some(&pass) => {
+                used.push(pass);
+            }
+            _ => {}
+        }
+    }
+    pass_visibility.retain(|(pid, _, _)| used.contains(pid));
 }
 
 #[inline]
@@ -10903,11 +11007,13 @@ fn fuse_legal_intra_cb_gmem_passes(
     pass_ds_read_only: &[bool],
     pass_use_resources: &mut BTreeMap<u32, Vec<(NmResourceToken, u32)>>,
     pass_draw_counts: &mut Vec<u32>,
-    pass_visibility: &[(u32, NmResourceToken, VisibilityResultType)],
+    pass_visibility: &mut Vec<(u32, NmResourceToken, VisibilityResultType)>,
+    oq_scratch_bytes: u32,
     pass_separate_stencil: &[(u32, RenderPassAttachment)],
     max_ib_dwords: u32,
     max_ib_bo_refs: u32,
     max_ib_relocs: u32,
+    gmem_body_shared: bool,
 ) -> u64 {
     static ALLOW_SUBSET_MRT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let allow_subset_mrt = *ALLOW_SUBSET_MRT.get_or_init(|| {
@@ -10917,6 +11023,13 @@ fn fuse_legal_intra_cb_gmem_passes(
         )
     });
     let mut budget_bos: crate::FxHashSet<u64> = crate::FxHashSet::default();
+    static LOG_MERGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let log_merge = *LOG_MERGE.get_or_init(|| matches!(std::env::var("NM_LOG_PASS_MERGE").as_deref(), Ok("1")));
+    let apart = |at: u32, pass: u32| {
+        if log_merge {
+            eprintln!("[NM-V2] pass {pass} stays apart, see batch_builder.rs:{at}");
+        }
+    };
     static LOG_FAST_SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let log_fast_sync = *LOG_FAST_SYNC.get_or_init(|| {
         matches!(
@@ -10937,8 +11050,12 @@ fn fuse_legal_intra_cb_gmem_passes(
     // Single-tile passes (tiles == 1) have 1x IB replay, so allow up to 4096 ops / 512 draws.
     let max_fused_pass_ops: usize = if allow_subset_mrt { 1024 } else { 192 };
     let max_fused_pass_draws: usize = if allow_subset_mrt { 128 } else { 48 };
-    let precheck_max_ops: usize = if allow_single_tile_boost { max_fused_pass_ops * 4 } else { max_fused_pass_ops };
-    let precheck_max_draws: usize = if allow_single_tile_boost { max_fused_pass_draws * 4 } else { max_fused_pass_draws };
+    // A body that the emitter writes once and calls per tile costs a multi-tile pass no more than a single-tile one.
+    let (max_fused_pass_ops, max_fused_pass_draws) =
+        if gmem_body_shared { (max_fused_pass_ops * 4, max_fused_pass_draws * 4) } else { (max_fused_pass_ops, max_fused_pass_draws) };
+    let single_tile_factor = if allow_single_tile_boost && !gmem_body_shared { 4 } else { 1 };
+    let precheck_max_ops: usize = max_fused_pass_ops * single_tile_factor;
+    let precheck_max_draws: usize = max_fused_pass_draws * single_tile_factor;
 
     // Fast attachment-match pre-check: fusion requires an EndPass immediately followed by a
     // described BeginPass targeting the same dimensions, sample_count, and at least one shared
@@ -11058,7 +11175,7 @@ fn fuse_legal_intra_cb_gmem_passes(
             PASS_FLAG_SELF_FEEDBACK | PASS_FLAG_FB_FETCH_BARRIER,
         );
         let p1_body = &orig[(idx + 1)..end1];
-        let p1_has_sync = pass_has_sync_or_non_render_op(p1_body);
+        let p1_fences = pass_fences(p1_body);
         let p1_has_uav_write = pass_has_uav_write(
             p1_body,
             arenas,
@@ -11066,14 +11183,21 @@ fn fuse_legal_intra_cb_gmem_passes(
         );
         // #250.3A: Seam resets viewport 0 only; never fuse a follow-on pass after multi-viewport P1!
         let p1_multi_vp = pass_uses_multi_viewport(p1_body, arenas);
-        if p1_has_sync
+        if p1_fences == PassFences::Inner
             || p1_has_uav_write
             || p1_multi_vp
-            || pass_visibility_for(pass_visibility, pid1).is_some()
             || pass_separate_stencil_for(pass_separate_stencil, pid1).is_some()
             || eval_gmem_eligible_for_fusion(d1, registry, chip_id, allow_gmem_batch, allow_ubwc_batch, fb1)
                 .is_none()
         {
+            apart(line!(), pid1);
+            if log_merge {
+                eprintln!(
+                    "[NM-V2]   fences {p1_fences:?} writes {p1_has_uav_write} viewports {p1_multi_vp} stencil {} feedback {fb1} tiled {}",
+                    pass_separate_stencil_for(pass_separate_stencil, pid1).is_some(),
+                    eval_gmem_eligible_for_fusion(d1, registry, chip_id, allow_gmem_batch, allow_ubwc_batch, fb1).is_some(),
+                );
+            }
             out.extend_from_slice(&orig[idx..=end1]);
             idx = end1 + 1;
             continue;
@@ -11092,6 +11216,14 @@ fn fuse_legal_intra_cb_gmem_passes(
         fused_pass_ids.clear();
         fused_pass_ids.push(pid1);
         let mut cur_end = end1;
+        // Updates of the merged passes so far; they belong behind the last draw of the merged pass.
+        let mut fence_updates: Vec<PlannedOp> = Vec::new();
+        let mut cur_updates = matches!(p1_fences, PassFences::Outer { updates: true, .. });
+        let mut cur_writes_no_memory: Option<bool> = None;
+        // Results are written when the merged pass ends, each slot once.
+        let mut cur_vis = pass_visibility_for(pass_visibility, pid1);
+        let (mut cur_vis_offsets, mut cur_vis_counting) =
+            if cur_vis.is_some() { pass_visibility_offsets(p1_body) } else { (Vec::new(), false) };
 
         // Greedily fuse immediately adjacent legal GMEM passes (P1 + P2 + P3 ...) with ZERO
         // intervening operations between EndPass(a) and BeginPass(b).
@@ -11107,6 +11239,7 @@ fn fuse_legal_intra_cb_gmem_passes(
                 break;
             };
             if arr1 != arr2 {
+                apart(line!(), pid2);
                 break;
             }
             let d2 = &arenas.pass_descs[d2_idx as usize];
@@ -11121,7 +11254,21 @@ fn fuse_legal_intra_cb_gmem_passes(
                 break;
             }
             let p2_body = &orig[(next_begin + 1)..end2];
-            let p2_has_sync = pass_has_sync_or_non_render_op(p2_body);
+            let p2_fences = pass_fences(p2_body);
+            // A fence between the two passes orders P2 behind what P1 writes. Its attachments need none of that: both passes
+            // draw into them in order, tile by tile. So the wait can move in front of P1 as long as P1's shaders write no
+            // memory. An update can always move back, behind P2.
+            let fence_between = matches!(p2_fences, PassFences::Outer { waits: true, .. });
+            if fence_between && cur_vis.is_some() {
+                apart(line!(), pid2);
+                break;
+            }
+            if fence_between
+                && !*cur_writes_no_memory.get_or_insert_with(|| pass_fragments_write_no_memory(&out[body_start..], arenas))
+            {
+                apart(line!(), pid2);
+                break;
+            }
             // Block BOTH P1 and P2 UAV writes (bindless + useResource/useHeap) for RAW/WAW/WAR safety!
             let p2_has_uav_write = pass_has_uav_write(
                 p2_body,
@@ -11139,15 +11286,15 @@ fn fuse_legal_intra_cb_gmem_passes(
             // the merged descriptor, which try_merge_gmem_pass_descs checks (e.g. a Load+Store P2 on
             // an unpadded linear target fuses behind a Clear+Store P1).
             let merged_body_len = out.len() - body_start;
-            if p2_has_sync
+            if p2_fences == PassFences::Inner
                 || p2_has_uav_write
                 || fb2
-                || pass_visibility_for(pass_visibility, pid2).is_some()
                 || pass_separate_stencil_for(pass_separate_stencil, pid2).is_some()
                 || d2.render_mode != RenderMode::Gmem
                 || merged_body_len + 5 + p2_body.len() > precheck_max_ops
                 || merged_draws + p2_draws > precheck_max_draws
             {
+                apart(line!(), pid2);
                 break;
             }
             // If P2 introduces MSAA resolve targets, verify earlier fused pass bodies AND their
@@ -11175,7 +11322,29 @@ fn fuse_legal_intra_cb_gmem_passes(
                 &p2_resolve_targets,
                 registry,
             ) {
+                apart(line!(), pid2);
                 break;
+            }
+            let p2_vis = pass_visibility_for(pass_visibility, pid2);
+            let (p2_vis_offsets, p2_vis_counting) =
+                if p2_vis.is_some() { pass_visibility_offsets(p2_body) } else { (Vec::new(), false) };
+            if let Some((buf, ty)) = cur_vis {
+                if let Some((buf2, ty2)) = p2_vis {
+                    // A pass of type Reset replaces what an earlier pass counted into the same slot.
+                    if buf != buf2
+                        || ty != ty2
+                        || (ty == VisibilityResultType::Reset && p2_vis_offsets.iter().any(|o| cur_vis_offsets.contains(o)))
+                        || (cur_vis_offsets.len() + p2_vis_offsets.len()) * 32 > oq_scratch_bytes as usize
+                    {
+                        apart(line!(), pid2);
+                        break;
+                    }
+                }
+                let (va, size) = registry.get_descriptor(buf).map_or((0, 0), |d| (d.gpu_addr.va, d.gpu_addr.size_bytes));
+                if pass_body_references_any_target(p2_body, arenas, &[pid2], pass_use_resources, &[(buf.id, va, va.saturating_add(size))], registry) {
+                    apart(line!(), pid2);
+                    break;
+                }
             }
             let cur_desc = merged_desc.as_ref().unwrap_or(d1);
             let Some((
@@ -11196,6 +11365,7 @@ fn fuse_legal_intra_cb_gmem_passes(
                 allow_ubwc_batch,
             )
             else {
+                apart(line!(), pid2);
                 break;
             };
             let merged_tiles = next_merged
@@ -11215,6 +11385,12 @@ fn fuse_legal_intra_cb_gmem_passes(
             if merged_body_len + 5 + p2_body.len() > eff_max_ops
                 || merged_draws + p2_draws > eff_max_draws
             {
+                apart(line!(), pid2);
+                break;
+            }
+            // An attachment that only one of the passes has can be read by the other, which is what the fence may be for.
+            if fence_between && used_subset_mrt {
+                apart(line!(), pid2);
                 break;
             }
             // v132b hazard guards for subset-MRT union fusion:
@@ -11230,6 +11406,7 @@ fn fuse_legal_intra_cb_gmem_passes(
                     registry,
                 )
             {
+                apart(line!(), pid2);
                 break;
             }
             if !d2_only_targets.is_empty()
@@ -11242,6 +11419,7 @@ fn fuse_legal_intra_cb_gmem_passes(
                     registry,
                 )
             {
+                apart(line!(), pid2);
                 break;
             }
 
@@ -11259,6 +11437,7 @@ fn fuse_legal_intra_cb_gmem_passes(
                     pass_use_resources,
                     bin_w,
                     bin_h,
+                    gmem_body_shared,
                     &mut budget_bos,
                 );
             if cand_body_dw > u64::from(max_ib_dwords.saturating_sub(16))
@@ -11267,7 +11446,34 @@ fn fuse_legal_intra_cb_gmem_passes(
                 || cand_relocs > max_ib_relocs
             {
                 fused_pass_ids.pop();
+                apart(line!(), pid2);
                 break;
+            }
+
+            if cur_updates {
+                let mut keep = body_start;
+                for i in body_start..out.len() {
+                    if let PlannedOp::FenceSync { is_signal: true, .. } = out[i] {
+                        if !fence_updates.iter().any(|u| same_fence_sync(u, &out[i])) {
+                            fence_updates.push(out[i]);
+                        }
+                    } else {
+                        out[keep] = out[i];
+                        keep += 1;
+                    }
+                }
+                out.truncate(keep);
+            }
+            if matches!(p2_fences, PassFences::Outer { waits: true, .. }) {
+                for op in p2_body.iter().filter(|o| matches!(o, PlannedOp::FenceSync { is_signal: false, .. })) {
+                    let known = out[body_start..]
+                        .iter()
+                        .take_while(|o| !is_draw_op(o))
+                        .any(|o| same_fence_sync(o, op));
+                    if !known {
+                        out.insert(body_start, *op);
+                    }
+                }
             }
 
             // Seam state reset: restore exact Metal default render-encoder state before P2's body
@@ -11311,7 +11517,15 @@ fn fuse_legal_intra_cb_gmem_passes(
             out.push(PlannedOp::SetFsPrefetch {
                 payload: NmFsPrefetchPayload::default(),
             });
-            out.extend_from_slice(p2_body);
+            if cur_vis_counting {
+                out.push(PlannedOp::SetVisibilityResult { mode: VisibilityResultMode::Disabled, offset: 0 });
+            }
+            cur_vis = cur_vis.or(p2_vis);
+            cur_vis_counting = p2_vis_counting;
+            cur_vis_offsets.extend(p2_vis_offsets);
+            out.extend(p2_body.iter().filter(|o| !matches!(o, PlannedOp::FenceSync { is_signal: false, .. })));
+            cur_updates = matches!(p2_fences, PassFences::Outer { updates: true, .. });
+            cur_writes_no_memory = cur_writes_no_memory.map(|w| w && pass_fragments_write_no_memory(p2_body, arenas));
             // Preserve P2's useResource:/useHeap: declarations on the fused pass (pid1).
             if let Some(p2_used) = pass_use_resources.remove(&pid2) {
                 let dst = pass_use_resources.entry(pid1).or_default();
@@ -11342,6 +11556,7 @@ fn fuse_legal_intra_cb_gmem_passes(
             // #250.3A: If P2 used multi-viewport, stop chaining further passes after P2 so P3
             // cannot inherit dirty viewports 1..15!
             if p2_multi_vp {
+                apart(line!(), pid2);
                 break;
             }
         }
@@ -11360,6 +11575,15 @@ fn fuse_legal_intra_cb_gmem_passes(
             desc: Some(desc),
             array_len: arr1,
         };
+        if let Some((buf, ty)) = cur_vis {
+            pass_visibility.retain(|(pid, _, _)| !fused_pass_ids.contains(pid));
+            pass_visibility.push((pid1, buf, ty));
+        }
+        for update in fence_updates {
+            if !out[body_start..].iter().rev().take_while(|o| !is_draw_op(o)).any(|o| same_fence_sync(o, &update)) {
+                out.push(update);
+            }
+        }
         out.push(PlannedOp::EndPass { pass_id: pid1 });
         idx = cur_end + 1;
     }
@@ -11510,6 +11734,13 @@ impl BatchLifecycleManager {
             fence,
             leases: prepared.leases,
         });
+    }
+
+    /// Does a submission whose fence is not `reached` use a resource that `uses` names?
+    pub fn is_used_by_running(&self, reached: impl Fn(NmFenceToken) -> bool, uses: impl Fn(u64) -> bool) -> bool {
+        self.inflight
+            .iter()
+            .any(|b| b.leases.iter().any(|(t, _)| uses(t.id)) && !reached(b.fence))
     }
 
     /// Return the newest in-flight fence value whose lease set references `token_id`.
@@ -12724,12 +12955,15 @@ mod occlusion_query_tests {
         assert_ne!(cs_bar.flags & command_flags::REQUIRES_CACHE_FLUSH, 0);
         assert_ne!(cs_bar.flags & command_flags::REQUIRES_CACHE_INVALIDATE, 0);
 
-        // Adjacent OQ passes (non-OQ + OQ, and OQ + OQ) must NEVER fuse!
-        for pair in [
-            (None, Some((vis_buf, VisibilityResultType::Reset))),
+        // A pass that counts samples fuses with one that does not, but not with one of the other result type.
+        for (pair, fused) in [
+            ((None, Some((vis_buf, VisibilityResultType::Reset))), 1),
             (
-                Some((vis_buf, VisibilityResultType::Reset)),
-                Some((vis_buf, VisibilityResultType::Accumulate)),
+                (
+                    Some((vis_buf, VisibilityResultType::Reset)),
+                    Some((vis_buf, VisibilityResultType::Accumulate)),
+                ),
+                0,
             ),
         ] {
             let mut fplan = CommandPlan::new(
@@ -12754,6 +12988,9 @@ mod occlusion_query_tests {
                         vis_opt,
                     )
                     .unwrap();
+                if vis_opt.is_some() {
+                    fplan.set_visibility_result(VisibilityResultMode::Counting, 8).unwrap();
+                }
                 fplan
                     .draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
                     .unwrap();
@@ -12761,7 +12998,7 @@ mod occlusion_query_tests {
             }
             let mut fcache = CacheOwnershipTracker::default();
             let ffrozen = fplan.freeze_to_batch_inprocess(&reg, &mut fcache, 1).unwrap();
-            assert_eq!(ffrozen.telemetry.gmem_fused_pass_count, 0);
+            assert_eq!(ffrozen.telemetry.gmem_fused_pass_count, fused);
         }
     }
 

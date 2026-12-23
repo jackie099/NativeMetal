@@ -206,9 +206,7 @@ void IbWriter::reset_scratch(uint32_t chip_id, uint32_t max_dwords) {
     batch_.fences.clear();
     batch_.ib2_words.clear();
     batch_.ib2_patches.clear();
-    if (batch_.words.capacity() < max_dwords) {
-        batch_.words.reserve(max_dwords);
-    }
+    batch_.words.reserve(max_dwords);
     segment_open_ = false;
     hw_3d_init_emitted_ = false;
     ccu_cntl_emitted_ = false;
@@ -250,7 +248,7 @@ IbWriter::IbWriter(IbLimits limits, SegmentedBatch &&recycled, bool present_only
     batch_.fences.clear();
     batch_.ib2_words.clear();
     batch_.ib2_patches.clear();
-    if (batch_.words.capacity() < 4096) batch_.words.reserve(4096);
+    batch_.words.reserve(4096);
     if (!limits_.skip_reloc_tables) {
         if (batch_.bo_refs.capacity() < 64) batch_.bo_refs.reserve(64);
         if (batch_.relocs.capacity() < 128) batch_.relocs.reserve(128);
@@ -261,7 +259,34 @@ uint32_t IbWriter::current_segment_dwords() const {
     if (!segment_open_ || batch_.segments.empty()) {
         return 0;
     }
-    return batch_.segments.back().word_count;
+    return open_words();
+}
+
+void IbWriter::update_room() {
+    uint64_t left = 0u;
+    if (segment_open_ && !batch_.segments.empty()) {
+        // Largest IB1 size that passes segment_bo_dwords(size, ib2) <= max_dwords_per_ib.
+        uint64_t budget = limits_.max_dwords_per_ib;
+        if (current_segment_ib2_dwords_ != 0u) {
+            budget = budget > current_segment_ib2_dwords_
+                ? (budget - current_segment_ib2_dwords_) & ~uint64_t(kIb2AlignDwords - 1u)
+                : 0u;
+        }
+        const uint64_t used = open_words();
+        left = budget > used ? budget - used : 0u;
+    }
+    batch_.words.set_room(left);
+}
+
+bool IbWriter::make_room(uint32_t count) {
+    if (!segment_open_ || batch_.segments.empty() ||
+        segment_bo_dwords(static_cast<uint64_t>(open_words()) + count, current_segment_ib2_dwords_) >
+            limits_.max_dwords_per_ib) {
+        return false;
+    }
+    batch_.words.reserve_more(count);
+    update_room();
+    return true;
 }
 
 uint32_t IbWriter::current_segment_ib2_dwords() const {
@@ -372,6 +397,7 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
     current_segment_ib2_dwords_ = 0;
     seg_bo_index_.reset();
     break_sds_coalesce();
+    update_room();
 
     // Adreno 740 Gen7 BR/BV dual-pipe contract (Mesa tu_cmd_buffer.cc:2466-2536, golden
     // 01_desktop_idle__pid169__sub1.txt:6-7,261-262): enter IB1 in CP_SET_THREAD_BOTH, run
@@ -477,7 +503,7 @@ NmEmitStatus IbWriter::close_current_segment(bool emit_post_barrier, bool is_fin
         if (st != NM_EMIT_OK) return st;
         concurrent_bin_active_ = false;
     }
-    if (emit_post_barrier && limits_.emit_ib1_preamble && batch_.segments.back().word_count > 0) {
+    if (emit_post_barrier && limits_.emit_ib1_preamble && open_words() > 0) {
         batch_.segments.back().flags |= NM_IB_SEG_HAS_POST_BARRIER;
         if (chip_id() == NM_ADRENO725_CHIP_ID) {
             // Stage4 segment boundary, including out-of-pass A2D writes.
@@ -502,8 +528,10 @@ NmEmitStatus IbWriter::close_current_segment(bool emit_post_barrier, bool is_fin
             if (st != NM_EMIT_OK) return st;
         }
     }
+    batch_.segments.back().word_count = open_words();
     segment_open_ = false;
     break_sds_coalesce();
+    update_room();
     return NM_EMIT_OK;
 }
 
@@ -649,13 +677,14 @@ NmEmitStatus IbWriter::append_ib2_block(const uint32_t *words, uint32_t count,
     }
     const uint64_t padded = ib2_padded_dwords(count);
     const uint64_t next_ib2 = static_cast<uint64_t>(current_segment_ib2_dwords_) + padded;
-    const uint64_t next_bo = segment_bo_dwords(batch_.segments.back().word_count, next_ib2);
+    const uint64_t next_bo = segment_bo_dwords(open_words(), next_ib2);
     if (next_ib2 > UINT32_MAX || next_bo > limits_.max_dwords_per_ib) {
         return NM_EMIT_ERR_OUT_OF_CAPACITY;
     }
     *out_ib2_word_offset = static_cast<uint32_t>(batch_.ib2_words.size());
-    batch_.ib2_words.insert(batch_.ib2_words.end(), words, words + count);
+    batch_.ib2_words.append(words, count);
     current_segment_ib2_dwords_ = static_cast<uint32_t>(next_ib2);
+    update_room();
     return NM_EMIT_OK;
 }
 
@@ -666,7 +695,7 @@ NmEmitStatus IbWriter::emit_ib2_call(uint32_t ib2_word_offset, uint32_t ib2_word
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     const uint32_t seg_idx = batch_.segments.back().ib_index;
-    const uint32_t ib1_patch_off = batch_.segments.back().word_count + 1u;
+    const uint32_t ib1_patch_off = open_words() + 1u;
     const uint32_t payload[3] = {0u, 0u, ib2_word_count};
     sysmem_mrt_dirty_mask_ = 0xFFu;
     invalidate_sysmem_fast_chain();
@@ -698,7 +727,7 @@ NmEmitStatus IbWriter::emit_fs_tex_indirect_load(uint32_t ib2_desc_word_offset, 
         CP_LOAD_STATE6_0_STATE_SRC(SS6_INDIRECT) |
         CP_LOAD_STATE6_0_STATE_BLOCK(SB6_FS_TEX) |
         CP_LOAD_STATE6_0_NUM_UNIT(num_tex);
-    const uint32_t load_patch_off = batch_.segments.back().word_count + 2u;
+    const uint32_t load_patch_off = open_words() + 2u;
     const uint32_t load_payload[3] = {state0, 0u, 0u};
     NmEmitStatus st = emit_pkt7(CP_LOAD_STATE6_FRAG, load_payload, 3u);
     if (st != NM_EMIT_OK) {
@@ -711,7 +740,7 @@ NmEmitStatus IbWriter::emit_fs_tex_indirect_load(uint32_t ib2_desc_word_offset, 
     load_patch.ib2_word_count = desc_words;
     batch_.ib2_patches.push_back(load_patch);
 
-    const uint32_t base_patch_off = batch_.segments.back().word_count + 1u;
+    const uint32_t base_patch_off = open_words() + 1u;
     const uint32_t zero_qw[2] = {0u, 0u};
     st = emit_pkt4(REG_A6XX_SP_PS_TEXMEMOBJ_BASE, zero_qw, 2u);
     if (st != NM_EMIT_OK) {
@@ -737,9 +766,8 @@ NmEmitStatus IbWriter::emit_sds_entry(uint32_t group_id, const uint32_t entry[3]
         (last_sds_payload_dwords_ + 3u) <= 96u &&
         (last_sds_gid_mask_ & gbit) == 0u;
     if (can_coalesce) {
-        const NmEmitStatus st = claim_ib1_words(3u);
-        if (st != NM_EMIT_OK) return st;
-        append_claimed_words(entry, 3u);
+        if (!has_room(3u)) return claim_error(); // the open packet stays open
+        std::memcpy(claim_words(3u), entry, 3u * sizeof(uint32_t));
         last_sds_payload_dwords_ += 3u;
         batch_.words[last_sds_hdr_word_] =
             pm4_pkt7_hdr(static_cast<uint8_t>(CP_SET_DRAW_STATE),
@@ -749,10 +777,10 @@ NmEmitStatus IbWriter::emit_sds_entry(uint32_t group_id, const uint32_t entry[3]
         return NM_EMIT_OK;
     }
     const uint32_t hdr_idx = static_cast<uint32_t>(batch_.words.size());
-    const NmEmitStatus st = claim_ib1_words(4u);
-    if (st != NM_EMIT_OK) return st;
-    batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(CP_SET_DRAW_STATE), 3u));
-    append_claimed_words(entry, 3u);
+    if (!has_room(4u)) return claim_error(); // here too
+    uint32_t *const dst = claim_words(4u);
+    dst[0] = pm4_pkt7_hdr(static_cast<uint8_t>(CP_SET_DRAW_STATE), 3u);
+    std::memcpy(dst + 1, entry, 3u * sizeof(uint32_t));
     if (a750_coalesce_sds_enabled()) {
         last_sds_hdr_word_ = hdr_idx;
         last_sds_end_word_ = static_cast<uint32_t>(batch_.words.size());
@@ -933,44 +961,33 @@ void IbWriter::set_graphics_bindless(uint32_t slot, uint64_t va, const NmResourc
 
 // `emit_pkt7` and `emit_raw_words` are inlined in `ib_writer.hpp` so constant opcodes fold at compile time.
 
-NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t> *reg_vals, size_t count) {
+NmEmitStatus IbWriter::emit_context_reg_bunch(const RegValue *reg_vals, size_t count) {
     if (!reg_vals || count == 0 || count * 2 > 0x3FFFu) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
-    if (!segment_open_ || batch_.segments.empty()) {
+    const uint32_t total_dwords = 1u + static_cast<uint32_t>(count * 2u);
+    if (!has_room(total_dwords)) {
+        return claim_error();
+    }
+    // A6xx/A7xx CP_CONTEXT_REG_BUNCH strictly forbids non-context & A2D registers:
+    // hardware context register banks are exclusively 0x8000..0xBFFF with bit 10 (0x0400) == 0.
+    // The words are written behind the end of the buffer and only claimed if all registers are allowed.
+    uint32_t *dst = batch_.words.end();
+    uint32_t bad = 0u;
+    *dst++ = pm4_pkt7_hdr(static_cast<uint8_t>(CP_CONTEXT_REG_BUNCH), static_cast<uint16_t>(count * 2u));
+    for (size_t i = 0; i < count; ++i) {
+        bad |= (reg_vals[i].reg & ~0x3BFFu) ^ 0x8000u;
+        *dst++ = reg_vals[i].reg;
+        *dst++ = reg_vals[i].value;
+    }
+    if (bad != 0u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
-    const uint32_t total_dwords = 1u + static_cast<uint32_t>(count * 2u);
-    auto &seg = batch_.segments.back();
-    if (segment_bo_dwords(static_cast<uint64_t>(seg.word_count) + total_dwords,
-                          current_segment_ib2_dwords_) > limits_.max_dwords_per_ib) {
-        return NM_EMIT_ERR_OUT_OF_CAPACITY;
-    }
-    for (size_t i = 0; i < count; ++i) {
-        const uint32_t reg = reg_vals[i].first;
-        // A6xx/A7xx CP_CONTEXT_REG_BUNCH strictly forbids non-context & A2D registers:
-        // hardware context register banks are exclusively 0x8000..0xBFFF with bit 10 (0x0400) == 0.
-        if (reg < 0x8000u || reg >= 0xC000u || (reg & 0x0400u) != 0u) {
-            return NM_EMIT_ERR_INVALID_ARGUMENT;
-        }
-    }
-    const uint32_t hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_CONTEXT_REG_BUNCH),
-                                      static_cast<uint16_t>(count * 2u));
-    break_sds_coalesce();
-    const size_t base = batch_.words.size();
-    batch_.words.resize(base + total_dwords);
-    uint32_t *dst = batch_.words.data() + base;
-    *dst++ = hdr;
-    for (size_t i = 0; i < count; ++i) {
-        *dst++ = reg_vals[i].first;
-        *dst++ = reg_vals[i].second;
-    }
-    seg.word_count += total_dwords;
-    last_pkt_was_wfi_ = false;
+    (void)claim_words(total_dwords);
     return NM_EMIT_OK;
 }
 
-NmEmitStatus IbWriter::emit_context_reg_bunch(const std::vector<std::pair<uint32_t, uint32_t>> &reg_vals) {
+NmEmitStatus IbWriter::emit_context_reg_bunch(const std::vector<RegValue> &reg_vals) {
     return emit_context_reg_bunch(reg_vals.data(), reg_vals.size());
 }
 
@@ -2786,7 +2803,7 @@ NmEmitStatus IbWriter::emit_a750_vpc_attr_buf(bool gmem, bool already_both_threa
     const auto r_vpc_sz = VPC_ATTR_BUF_GMEM_SIZE(A7XX, .vpc_attr_buf_gmem_size = sz);
     const auto r_vpc_base = VPC_ATTR_BUF_GMEM_BASE(A7XX, .vpc_attr_buf_gmem_base = base);
     const auto r_pc_sz = PC_ATTR_BUF_GMEM_SIZE(A7XX, .pc_attr_buf_gmem_size = sz);
-    const std::pair<uint32_t, uint32_t> bunch[3] = {
+    const RegValue bunch[3] = {
         {r_vpc_sz.reg, static_cast<uint32_t>(r_vpc_sz.value)},
         {r_vpc_base.reg, static_cast<uint32_t>(r_vpc_base.value)},
         {r_pc_sz.reg, static_cast<uint32_t>(r_pc_sz.value)},
@@ -2937,7 +2954,7 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
         .varyings = false,
     );
 
-    const std::pair<uint32_t, uint32_t> bunch[20] = {
+    const RegValue bunch[20] = {
         {sp_mode.reg, static_cast<uint32_t>(sp_mode.value)},
         {sp_update.reg, static_cast<uint32_t>(sp_update.value)},
         {cs_const_cfg.reg, static_cast<uint32_t>(cs_const_cfg.value)},
@@ -3007,7 +3024,7 @@ NmEmitStatus IbWriter::sync_compute_threadsize(bool thread128, uint32_t wg_tile_
             ? WORKITEMRASTORDER_TILED
             : WORKITEMRASTORDER_LINEAR,
     );
-    const std::pair<uint32_t, uint32_t> bunch[3] = {
+    const RegValue bunch[3] = {
         {cs_cntl_0.reg, static_cast<uint32_t>(cs_cntl_0.value)},
         {cs_wge.reg, static_cast<uint32_t>(cs_wge.value)},
         {cs_wie_1.reg, static_cast<uint32_t>(cs_wie_1.value)},

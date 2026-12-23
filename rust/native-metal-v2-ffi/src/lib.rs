@@ -104,6 +104,17 @@ type ActiveTransport = backend_xnu_adreno::transport::MockXnuTransport;
 // `NativeAdrenoMetal.bundle` on macOS (`bl _nm_pm4_a740_emit_batch` — zero indirect PAC hazards).
 #[allow(dead_code)]
 const NM_PM4_EMIT_FLAG_GMEM_IB2: u32 = 1 << 0;
+
+/// Whether tiled passes are emitted with one draw body that every tile calls. The planner sizes merged passes with it.
+fn gmem_ib2_enabled() -> bool {
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var("NM_V2_DISABLE_GMEM_IB2").as_deref() != Ok("1"))
+    }
+    #[cfg(not(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock"))))]
+    false
+}
 #[allow(dead_code)]
 const NM_PM4_EMIT_FLAG_NO_RELOC_TABLES: u32 = 1 << 1;
 
@@ -633,6 +644,7 @@ impl BatchPools {
             DESKTOP_MAX_BO_REFS_PER_IB,
             DESKTOP_MAX_RELOCS_PER_IB,
         );
+        plan.set_gmem_body_shared(gmem_ib2_enabled());
         if let Some(leases) = self.lease_set_pool.pop() {
             plan.set_explicit_leases(leases);
         } else {
@@ -708,6 +720,7 @@ impl DeviceInner {
                 DESKTOP_MAX_BO_REFS_PER_IB,
                 DESKTOP_MAX_RELOCS_PER_IB,
             );
+            plan.set_gmem_body_shared(gmem_ib2_enabled());
             plan.reserve_explicit_leases(512, 64);
             plan.set_global_write_filter(Some(Arc::clone(&self.batch_write_filter)));
             plan.set_global_import_filter(Some(Arc::clone(&self.imported_token_filter)));
@@ -988,6 +1001,14 @@ impl DeviceInner {
             self.retire_completed_fences_up_to_collecting(val, ftok, unlocked_frees);
             self.last_completed_fence = self.last_completed_fence.max(val);
         }
+    }
+
+    /// Does a submission that still runs use this import, or a view of it?
+    fn import_in_use(&self, root: NmResourceToken) -> bool {
+        self.lifecycle.is_used_by_running(
+            |fence| self.backend.status_page_fence_retired(fence),
+            |id| id == root.id || self.view_to_root.get(&id).is_some_and(|r| r.id == root.id),
+        )
     }
 
     /// 0-trap proactive retirement of GPU-completed fences via the RO shared status page so
@@ -1322,6 +1343,7 @@ impl NmV2Device {
                     DESKTOP_MAX_BO_REFS_PER_IB,
                     DESKTOP_MAX_RELOCS_PER_IB,
                 );
+                p.set_gmem_body_shared(gmem_ib2_enabled());
                 p.set_global_write_filter(Some(Arc::clone(&self.batch_write_filter)));
                 p.set_global_import_filter(Some(Arc::clone(&self.imported_token_filter)));
                 p.set_chip_id(self.chip_id);
@@ -1345,6 +1367,7 @@ impl NmV2Device {
             DESKTOP_MAX_BO_REFS_PER_IB,
             DESKTOP_MAX_RELOCS_PER_IB,
         );
+        plan.set_gmem_body_shared(gmem_ib2_enabled());
         plan.set_global_write_filter(Some(Arc::clone(&self.batch_write_filter)));
         plan.set_global_import_filter(Some(Arc::clone(&self.imported_token_filter)));
         let overflow = if let Ok(mut p) = self.pools.lock() {
@@ -10714,6 +10737,7 @@ fn batch_commit_impl(
             DESKTOP_MAX_BO_REFS_PER_IB,
             DESKTOP_MAX_RELOCS_PER_IB,
         );
+        replacement.set_gmem_body_shared(gmem_ib2_enabled());
         replacement.set_chip_id(d.chip_id);
         replacement.set_global_write_filter(Some(Arc::clone(&d.batch_write_filter)));
         replacement.set_global_import_filter(Some(Arc::clone(&d.imported_token_filter)));
@@ -10755,7 +10779,7 @@ fn batch_commit_impl(
             let mut pre_global = false;
             if prof_mode == 0u32 {
                 let approx_sub = d.submit_seq_atomic.load(Ordering::Relaxed);
-                if approx_sub % 10 == 0 {
+                if approx_sub % 9 == 0 {
                     static PID_TRIGGER_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
                     let pid_trig = PID_TRIGGER_PATH
                         .get_or_init(|| format!("/tmp/nm_prof_trigger_{}", std::process::id()));
@@ -11170,7 +11194,7 @@ fn batch_commit_impl(
                 let vsc_disabled = if vsc_override >= 0 {
                     vsc_override != 0
                 } else {
-                    !is_a750
+                    !is_a750 && d.chip_id != native_metal_schema::ADRENO725_CHIP_ID
                 };
                 if !vsc_disabled {
                     let has_rp = opt_prepared.as_ref().map_or_else(
@@ -11752,10 +11776,7 @@ fn batch_commit_impl(
         }
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let borrowed_pm4 = {
-            static GMEM_IB2_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let enable_ib2 = *GMEM_IB2_ENABLED.get_or_init(|| {
-                std::env::var("NM_V2_DISABLE_GMEM_IB2").as_deref() != Ok("1")
-            });
+            let enable_ib2 = gmem_ib2_enabled();
             let mut lrz_guard = d.lrz_tracker.lock().ok();
             let lrz_tracker_ptr: *mut NmPm4LrzTracker = if let Some(ref mut tr) = lrz_guard {
                 if lrz_reset_tracker {
@@ -12224,7 +12245,27 @@ fn batch_commit_impl(
         let mut pending_cleans: Vec<(NmResourceToken, Option<(u32, u64)>, usize, usize)> =
             Vec::with_capacity(clean_roots.len());
         let mut clean_err: Option<(NmResourceToken, _)> = None;
+        // Imports that this submission writes into become writable again, which waits for the jobs that still read them.
+        if g.backend.import_mapped_for_reading(None) {
+            for (tok, access) in frozen.leases.iter() {
+                let root_tok = g.root_bo_token(tok);
+                if (access & metal_plan::ACCESS_WRITE) == 0 || !g.backend.import_mapped_for_reading(Some(root_tok)) {
+                    continue;
+                }
+                let start = std::time::Instant::now();
+                while g.import_in_use(root_tok) && start.elapsed().as_millis() < 1000 {
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+                if let Err(e) = g.backend.map_import_for_writing(root_tok) {
+                    clean_err = Some((root_tok, e));
+                    break;
+                }
+            }
+        }
         for &(root_tok, managed_info) in &clean_roots {
+            if clean_err.is_some() {
+                break;
+            }
             let (off, req_len) = if let Some((_, _)) = managed_info {
                 match g.root_dirty_byte_range.get(&root_tok.id).copied() {
                     Some(Some((s, e))) if e > s => (s, e - s),
@@ -12233,6 +12274,18 @@ fn batch_commit_impl(
             } else {
                 (0u64, u64::MAX)
             };
+            if managed_info.is_none() && g.backend.import_wants_reading(root_tok) {
+                if frozen.leases.iter().any(|(t, access)| {
+                    (access & metal_plan::ACCESS_WRITE) != 0 && g.root_bo_token(t).id == root_tok.id
+                }) {
+                    g.backend.keep_import_writable(root_tok);
+                } else if !g.import_in_use(root_tok) {
+                    if let Err(e) = g.backend.map_import_for_reading(root_tok) {
+                        clean_err = Some((root_tok, e));
+                        break;
+                    }
+                }
+            }
             match g.backend.prepare_gpu_visible_range(root_tok, off, req_len) {
                 Ok(Some((ptr, len))) => {
                     prof_clean_bytes = prof_clean_bytes.saturating_add(len as u64);

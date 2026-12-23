@@ -2856,8 +2856,11 @@ static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
     const bool wantTriple = (access("/tmp/nm_disable_triple_buf", F_OK) != 0);
     if (gNmCaSetDebugOption && gNmCaTripleBufOptIdx != ~0u &&
         wantTriple != gNmCaTripleBufCur.load(std::memory_order_relaxed)) {
-        gNmCaSetDebugOption(gNmCaTripleBufOptIdx, wantTriple);
         gNmCaTripleBufCur.store(wantTriple, std::memory_order_relaxed);
+        // Never from here: a frame is being committed, and the option's observer takes the render server's lock, which the frame holds.
+        void (*setOption)(unsigned, bool) = gNmCaSetDebugOption;
+        const unsigned index = gNmCaTripleBufOptIdx;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ setOption(index, wantTriple); });
     }
     const bool disableFree = (access("/tmp/nm_disable_free_wakeup", F_OK) == 0);
     gNmCaFreeWakeupDisabled.store(disableFree, std::memory_order_relaxed);
@@ -5693,6 +5696,12 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
 
     NSMutableArray<NMV2NoCopyImportRoot *> *postDraining = nil;
     BOOL needExtraDrain = NO;
+    static const BOOL sLogImport = getenv("NM_LOG_IMPORT") != nullptr;
+    if (sLogImport) {
+        fprintf(stderr, "[NM-V2] no-copy import %p %llu KB: vm known %d, read-only %d, asked %u, got %u, coherency %u, token %llu\n",
+                (void *)(uintptr_t)pageBase, (unsigned long long)(pinBytes >> 10), reqVerified, reqImmutableRo, wantRo ? 1u : 3u,
+                effGpuAccess, rootInfo.coherency_mode, (unsigned long long)rootInfo.token_id);
+    }
     [_ioSurfaceRootCond lock];
     pending->_res = rootInfo;
     pending->_gpuAccessMask = effGpuAccess;
@@ -36115,7 +36124,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 @end
 
 // pong-gpuprof --draws: creating /tmp/nm_draws_trigger_PID lists every draw and dispatch of the next eight command buffers in
-// /tmp/nm_draws_PID.txt. Without the file this costs one load per draw and one access() per eight commits.
+// /tmp/nm_draws_PID.txt. A sandboxed app may not write in /tmp: both files are in its own temporary directory then.
+// Without the file this costs one load per draw and one access() per eight commits.
+static NSString *nm_draw_list_path(const char *what) {
+    static NSString *dir = access("/tmp", W_OK) == 0 ? @"/tmp" : NSTemporaryDirectory();
+    return [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"nm_draws_%s%d", what, getpid()]];
+}
 static std::mutex gNmDrawListLock;
 static NSMutableString *gNmDrawListText;
 static NSMutableDictionary<NSString *, NSData *> *gNmDrawListCode; // machine code of the shaders in the list
@@ -36132,7 +36146,7 @@ static void nm_draw_list_commit(void) {
                 [gNmDrawListText appendString:@"\n"];
             }
             gNmDrawListCode = nil;
-            [gNmDrawListText writeToFile:[NSString stringWithFormat:@"/tmp/nm_draws_%d.txt", getpid()]
+            [gNmDrawListText writeToFile:[nm_draw_list_path("") stringByAppendingString:@".txt"]
                               atomically:YES encoding:NSUTF8StringEncoding error:nil];
             gNmDrawListText = nil;
         } else {
@@ -36152,9 +36166,9 @@ static void nm_draw_list_commit(void) {
         }
         nm_pm4_a740_pong_opts(v);
     }
-    static char path[64];
+    static char path[1024];
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ snprintf(path, sizeof(path), "/tmp/nm_draws_trigger_%d", getpid()); });
+    dispatch_once(&once, ^{ strlcpy(path, nm_draw_list_path("trigger_").fileSystemRepresentation, sizeof(path)); });
     if (access(path, F_OK) != 0 || unlink(path) != 0) return;
     {
         std::lock_guard<std::mutex> g(gNmDrawListLock);
@@ -46459,6 +46473,12 @@ static const char *nm_v2_compiler_rev_str(void) {
 }
 
 #if NM_V2_HAS_AIR_COMPILER
+// A PM4 type 7 packet header: opcode and payload length, each with its odd-parity bit.
+static uint32_t nm_v2_pm4_type7(uint32_t op, uint32_t count) {
+    return 0x70000000u | count | ((uint32_t)!(__builtin_popcount(count) & 1) << 15) | (op << 16) |
+           ((uint32_t)!(__builtin_popcount(op) & 1) << 23);
+}
+
 static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src) {
     NMV2Function *fn = [[NMV2Function alloc] init];
     fn->_device = src->_device;
@@ -48319,7 +48339,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         const char *env = getenv("NM_DISABLE_BINNING_VS");
         sDisableBinningVsBuild = (env != nullptr && env[0] != '\0' && env[0] != '0');
     });
-    if (isA750Pso && !sDisableSds && !sDisableBinningVsBuild && sdsWritten > 0u && linkedFromAir &&
+    // The A730 needs it even more: its binning pass runs alone, in front of the drawing. Maps' globe spends 2 of 4.8 ms there.
+    const BOOL isA730Pso = (nm_v2_state_chip_id(st) == 0x07030002u);
+    if ((isA750Pso || isA730Pso) && !sDisableSds && !sDisableBinningVsBuild && sdsWritten > 0u && linkedFromAir &&
         vsFn->_hasAirCompiled && vsHasAirSource &&
         vsFn->_airCompiled.reflection.output_count > 1u) {
         NMV2Function *binVs = nil;
@@ -48341,7 +48363,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                 cand->_hasAirCompiled && cand->_ir3Bytecode && cand->_ir3Bytecode.length > 0 &&
                 cand->_ir3Bytecode.length < vsFn->_ir3Bytecode.length &&
                 cand->_pvtmemSizeBytes == 0u &&
-                cand->_immWordsData.length == 0u &&
+                cand->_immWordsData.length <= 512u && cand->_immWordsData.length % 16u == 0u &&
+                cand->_immConstOffsetVec4 + cand->_immWordsData.length / 16u <= vsFn->_constlenVec4s &&
                 // BinningVS runs with the main VS's bound UBOs/constlen; reject if it embeds
                 // its own constant_data table (different offset/layout from vsFn's consts_ubo)
                 // or exceeds vsFn's SP_VS_CONST_CONFIG constlen or changes VA-table layout.
@@ -48466,15 +48489,26 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                     binExt2.clip_dist_47_loc = binLink.clip_dist_47_loc;
                     if (binLink.psize_loc != 255u) binExt2.ext2_flags |= NM_V2_RP_EXT2_HAS_PSIZE;
 
-                    uint32_t binSdsWords[512];
+                    uint32_t binSdsWords[512 + 4 + 128];
                     uint32_t binSdsWritten = 0u;
                     if (nm_v2_compile_pso_draw_state(
                             st->_dev, &binTpl,
                             pso->_hasMrtExt ? &pso->_mrtExt : nullptr,
                             &binLinkExt, &binExt2,
-                            binSdsWords, (uint32_t)(sizeof(binSdsWords) / sizeof(binSdsWords[0])),
+                            binSdsWords, 512u,
                             &binSdsWritten) == NM_V2_OK &&
                         binSdsWritten > 0u) {
+                        // As Turnip does (tu6_emit_xs): the variant's immediates travel with its program state.
+                        const uint32_t binImmWords = (uint32_t)(binVs->_immWordsData.length / 4u);
+                        if (binImmWords > 0u) {
+                            uint32_t *w = binSdsWords + binSdsWritten;
+                            w[0] = nm_v2_pm4_type7(0x32u /* CP_LOAD_STATE6_GEOM */, 3u + binImmWords);
+                            w[1] = binVs->_immConstOffsetVec4 | (1u << 14) /* ST6_CONSTANTS */ |
+                                   (8u << 18) /* SB6_VS_SHADER, SS6_DIRECT */ | ((binImmWords / 4u) << 22);
+                            w[2] = w[3] = 0u;
+                            memcpy(w + 4, binVs->_immWordsData.bytes, binImmWords * 4u);
+                            binSdsWritten += 4u + binImmWords;
+                        }
                         NMV2StateSegmentSlab *binSdsSlab = nil;
                         uint64_t binSdsVa = 0ULL;
                         if ([st _uploadPsoDrawStateWords:binSdsWords count:binSdsWritten outSlab:&binSdsSlab outVa:&binSdsVa] &&

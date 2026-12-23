@@ -3292,6 +3292,154 @@ mod tests {
             assert_eq!(frozen.telemetry.gmem_fused_pass_count, 1);
         }
 
+        // 2b. MTLFences between the passes: the usual wait-first / update-last pattern of an app that orders untracked
+        //     resources itself, with a last pass that only resolves.
+        {
+            let (vertex, fragment) = (native_metal_schema::stage_mask::VERTEX, native_metal_schema::stage_mask::FRAGMENT);
+            let link = |flags: u32| native_metal_schema::NmRenderPipelineLinkageExtPayload { flags, ..Default::default() };
+            let pure = link(crate::batch_builder::LINK_FLAG_FS_NO_SIDE_EFFECTS);
+            // Compressed depth-stencil that is loaded and stored, as an app gets it for a multisampled target.
+            let zs = crate::layout::compute_ubwc4_layout(256, 256, PixelFormat::Depth32FloatStencil8 as u16, 4, 1, 1).unwrap();
+            let mut zs_tex = make_gmem_tex(
+                2015, ADRENO740_VA_START + 0x7600_0000, 256, 256, PixelFormat::Depth32FloatStencil8, ImageLayout::Ubwc4, zs.pixel_pitch, zs.total_bo_bytes,
+            );
+            zs_tex.visibility.capability_flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND;
+            let zs_tex = reg.register_resource(zs_tex, None, None).unwrap();
+            let mut pso4 = pso;
+            pso4.sample_count = 4;
+            let msaa_rp = |load: LoadAction, resolve: bool| RenderPassDescriptor {
+                color_attachments: vec![RenderPassAttachment {
+                    texture: msaa_rt,
+                    load_action: load,
+                    store_action: if resolve { StoreAction::MultisampleResolve } else { StoreAction::Store },
+                    clear_value: [0; 4],
+                    resolve_texture: resolve.then_some(resolve_1x),
+                }],
+                depth_stencil_attachment: Some(RenderPassAttachment {
+                    texture: zs_tex,
+                    load_action: load,
+                    store_action: StoreAction::Store,
+                    clear_value: [1.0f32.to_bits(), 0, 0, 0],
+                    resolve_texture: None,
+                }),
+                render_width: 256,
+                render_height: 256,
+                sample_count: 4,
+                render_mode: RenderMode::Gmem,
+                stencil_clear_value: 0,
+                stencil_flags: 0,
+            };
+            // Per pass: draws, linkage, whether the update comes before the draws.
+            let run = |id: u64, shared: bool, passes: &[(usize, native_metal_schema::NmRenderPipelineLinkageExtPayload, bool)]| {
+                let mut cache = CacheOwnershipTracker::default();
+                let mut plan = CommandPlan::new(id, BackendKind::XnuAdreno, 0, flags_all | batch_flags::ALLOW_UBWC);
+                plan.set_ib_limits(1_000_000, 65_536, 1_048_576);
+                plan.set_gmem_body_shared(shared);
+                for (i, &(draws, link, early)) in passes.iter().enumerate() {
+                    let last = i + 1 == passes.len();
+                    plan.begin_render_pass_with_desc(msaa_rp(if i == 0 { LoadAction::Clear } else { LoadAction::Load }, last), true).unwrap();
+                    plan.fence_sync_scoped(false, fragment, vertex | fragment, 0);
+                    if early {
+                        plan.fence_sync_scoped(true, fragment, 0, 0);
+                    }
+                    if draws > 0 {
+                        plan.bind_render_pipeline_full(pso4, None, Some(link)).unwrap();
+                    }
+                    for _ in 0..draws {
+                        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+                    }
+                    if !early {
+                        plan.fence_sync_scoped(true, fragment, 0, 0);
+                    }
+                    plan.end_render_pass().unwrap();
+                }
+                let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+                assert!(validate_command_batch(&frozen.batch_bytes, 11).is_ok());
+                frozen
+            };
+            let opcodes = |batch: &[u8]| -> Vec<u16> {
+                let hdr: NmCommandBatchHeader = unsafe { core::ptr::read_unaligned(batch.as_ptr() as *const NmCommandBatchHeader) };
+                let cmds = unsafe { batch.as_ptr().add(hdr.commands_offset as usize) as *const NmCommandRecord };
+                (0..hdr.command_count as usize).map(|i| unsafe { core::ptr::read_unaligned(cmds.add(i)) }.opcode).collect()
+            };
+
+            let f = run(2020, true, &[(3, pure, false), (2, pure, false), (0, pure, false)]);
+            assert_eq!((f.telemetry.gmem_pass_count, f.telemetry.gmem_fused_pass_count), (1, 2));
+            let ops = opcodes(&f.batch_bytes);
+            let at = |op: CommandOpcode| -> Vec<usize> { (0..ops.len()).filter(|&i| ops[i] == op as u16).collect() };
+            let draws = at(CommandOpcode::DrawPrimitives);
+            assert_eq!(draws.len(), 5);
+            // One wait in front of every draw, one update behind them, both inside the merged pass.
+            let (waits, updates) = (at(CommandOpcode::WaitFence), at(CommandOpcode::SignalFence));
+            assert_eq!((waits.len(), updates.len()), (1, 1));
+            assert!(at(CommandOpcode::BeginPass)[0] < waits[0] && waits[0] < draws[0]);
+            assert!(draws[4] < updates[0] && updates[0] < at(CommandOpcode::EndPass)[0]);
+
+            // A fragment shader that may write memory, or one the planner knows nothing about, keeps the fence where it is.
+            let f = run(2021, true, &[(3, link(0), false), (2, pure, false)]);
+            assert_eq!((f.telemetry.gmem_pass_count, f.telemetry.gmem_fused_pass_count), (2, 0));
+            // Only the passes in front of the wait matter.
+            let f = run(2022, true, &[(3, pure, false), (2, link(0), false), (1, pure, false)]);
+            assert_eq!((f.telemetry.gmem_pass_count, f.telemetry.gmem_fused_pass_count), (2, 1));
+            // An update in front of the draws covers only what came before it.
+            let f = run(2023, true, &[(3, pure, true), (2, pure, false)]);
+            assert_eq!((f.telemetry.gmem_pass_count, f.telemetry.gmem_fused_pass_count), (2, 0));
+            // Many draws merge when the emitter writes them once, and stay apart when every tile gets its own copy.
+            let f = run(2024, true, &[(200, pure, false), (4, pure, false)]);
+            assert_eq!((f.telemetry.gmem_pass_count, f.telemetry.gmem_fused_pass_count), (1, 1));
+
+            // Occlusion results. Per pass: result type, slots it counts into (the last one stays on), pipeline linkage.
+            use native_metal_schema::{VisibilityResultMode as Mode, VisibilityResultType as Type};
+            let vis = |id: u64, fences: bool, bufs: [NmResourceToken; 2], passes: [(Type, &[u64]); 2]| {
+                let mut cache = CacheOwnershipTracker::default();
+                let mut plan = CommandPlan::new(id, BackendKind::XnuAdreno, 0, flags_all);
+                plan.set_ib_limits(1_000_000, 65_536, 1_048_576);
+                plan.set_gmem_body_shared(true);
+                plan.set_oq_scratch(ev_buf, ADRENO740_VA_START + 0x7006_0000, 96).unwrap();
+                for (i, (ty, slots)) in passes.into_iter().enumerate() {
+                    plan.begin_render_pass_with_desc(msaa_rp(if i == 0 { LoadAction::Clear } else { LoadAction::Load }, i == 1), true).unwrap();
+                    plan.set_active_pass_visibility_result(bufs[i], ty).unwrap();
+                    if fences {
+                        plan.fence_sync_scoped(false, fragment, vertex | fragment, 0);
+                    }
+                    plan.bind_render_pipeline_full(pso4, None, Some(pure)).unwrap();
+                    for &slot in slots {
+                        plan.set_visibility_result(Mode::Counting, slot).unwrap();
+                        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+                    }
+                    plan.end_render_pass().unwrap();
+                }
+                let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+                assert!(validate_command_batch(&frozen.batch_bytes, 11).is_ok());
+                frozen
+            };
+            let fused = |f: &crate::FrozenBatch| (f.telemetry.gmem_pass_count, f.telemetry.gmem_fused_pass_count);
+            let one = [bl_pool, bl_pool];
+            // A buffer that no pass counts into changes nothing.
+            assert_eq!(fused(&vis(2030, true, one, [(Type::Reset, &[]), (Type::Reset, &[])])), (1, 1));
+            assert_eq!(fused(&vis(2031, false, [bl_pool, uav_buf], [(Type::Reset, &[8]), (Type::Accumulate, &[])])), (1, 1));
+            // Different slots of one buffer: the merged pass writes each of them once, and counting is off between the passes.
+            let f = vis(2032, false, one, [(Type::Reset, &[8]), (Type::Reset, &[16, 24])]);
+            assert_eq!(fused(&f), (1, 1));
+            let hdr: NmCommandBatchHeader = unsafe { core::ptr::read_unaligned(f.batch_bytes.as_ptr() as *const NmCommandBatchHeader) };
+            let cmds = unsafe { f.batch_bytes.as_ptr().add(hdr.commands_offset as usize) as *const NmCommandRecord };
+            let modes: Vec<(u64, u64)> = (0..hdr.command_count as usize)
+                .map(|i| unsafe { core::ptr::read_unaligned(cmds.add(i)) })
+                .filter(|c| c.opcode == CommandOpcode::SetVisibilityResult as u16)
+                .map(|c| (c.inline_args[0], c.inline_args[1]))
+                .collect();
+            let on = Mode::Counting as u64;
+            assert_eq!(modes, [(on, 8), (0, 0), (on, 16), (on, 24)]);
+            // The same slot counted twice adds up only for the type that accumulates.
+            assert_eq!(fused(&vis(2033, false, one, [(Type::Reset, &[8]), (Type::Reset, &[8])])), (2, 0));
+            assert_eq!(fused(&vis(2034, false, one, [(Type::Accumulate, &[8]), (Type::Accumulate, &[8])])), (1, 1));
+            // Two buffers, more slots than the scratch buffer holds, and a fence behind results that something may read.
+            assert_eq!(fused(&vis(2035, false, [bl_pool, uav_buf], [(Type::Reset, &[8]), (Type::Reset, &[16])])), (2, 0));
+            assert_eq!(fused(&vis(2036, false, one, [(Type::Reset, &[8, 16]), (Type::Reset, &[24, 32])])), (2, 0));
+            assert_eq!(fused(&vis(2037, true, one, [(Type::Reset, &[8]), (Type::Reset, &[])])), (2, 0));
+            assert_eq!(fused(&vis(2038, true, one, [(Type::Reset, &[]), (Type::Reset, &[8])])), (1, 1));
+        }
+
         // 3. Negative 1: Intervening BlitCopyTexture read on target MUST NOT fuse!
         {
             let mut plan = CommandPlan::new(2002, BackendKind::XnuAdreno, 0, flags_all);

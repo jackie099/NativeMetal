@@ -22,6 +22,7 @@ static void nm_pong_load_debug(const char *path, uid_t owner) {
         {"sysmem", "NATIVE_METAL_FORCE_SYSMEM"},
         {"no-gmem", "NATIVE_METAL_FORCE_SYSMEM"},
         {"no-gmem", "NM_PONG_NO_GMEM"},
+        {"no-binvs", "NM_DISABLE_BINNING_VS"}, // the sorting step runs the whole vertex shader, as before 2026-12-23
         {"no-cb", "NM_PONG_NO_CB"},
         {"no-cb", "NATIVE_METAL_DISABLE_HW_VSC"},
         {"no-lrz", "NATIVE_METAL_DISABLE_LRZ"},
