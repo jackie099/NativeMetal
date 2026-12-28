@@ -335,10 +335,16 @@ inline bool write_all(int fd, const uint8_t *buf, size_t len) {
 }
 
 inline bool fsync_fd(int fd) {
-#if defined(F_FULLFSYNC) && (!defined(__APPLE__) || (defined(TARGET_OS_OSX) && TARGET_OS_OSX))
-    if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
+    // No F_FULLFSYNC here: on this port it finishes a whole APFS checkpoint with write-through writes, for every new shader.
+    if (::fsync(fd) == 0) return true;
+#if defined(__APPLE__) && defined(TARGET_OS_OSX) && TARGET_OS_OSX
+    // The WebKit GPU sandbox can allow writes and rename but deny sync.
+    // Only this disposable cache tolerates that denial. A partial entry
+    // after a crash will fail the length or digest check on load.
+    return errno == EPERM;
+#else
+    return false;
 #endif
-    return ::fsync(fd) == 0;
 }
 
 inline uint64_t key_prefix_u64(const Key &key) {

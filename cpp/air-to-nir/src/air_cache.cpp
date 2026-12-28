@@ -291,6 +291,19 @@ bool write_all(int fd, const uint8_t *buf, size_t len) {
     return true;
 }
 
+bool fsync_fd(int fd) {
+    // No F_FULLFSYNC here: on this port it finishes a whole APFS checkpoint with write-through writes, for every new shader.
+    if (::fsync(fd) == 0) return true;
+#if defined(__APPLE__) && defined(TARGET_OS_OSX) && TARGET_OS_OSX
+    // The WebKit GPU sandbox can allow writes and rename but deny sync.
+    // Only this disposable cache tolerates that denial. A partial entry
+    // after a crash will fail the length or digest check on load.
+    return errno == EPERM;
+#else
+    return false;
+#endif
+}
+
 bool is_metal_sandbox_cache_dir(const char *cache_dir) {
     return cache_dir &&
            (std::strstr(cache_dir, "/com.apple.metal/") != nullptr ||
@@ -971,12 +984,9 @@ NmAirCacheStatus nm_air_cache_store_ex(const char *cache_dir,
     }
 
     const bool wrote = write_all(fd, file_buf.data(), file_buf.size());
-    // WebKit's graphics process may not call fsync or F_FULLFSYNC (its sandbox answers EPERM). A failed sync must
-    // not throw the shader away, or it is compiled again at every launch. The entry carries a SHA-256 of all its bytes: a file
-    // torn by a crash is a miss, never a wrong shader. So the sync is best effort, and a plain one.
-    if (wrote) (void)::fsync(fd);
+    const bool synced = wrote && fsync_fd(fd);
     const bool closed = (::close(fd) == 0);
-    if (!wrote || !closed) {
+    if (!synced || !closed) {
         (void)::unlink(tmp_path.c_str());
         return NM_AIR_CACHE_ERR_IO;
     }
