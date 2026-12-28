@@ -5696,12 +5696,6 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
 
     NSMutableArray<NMV2NoCopyImportRoot *> *postDraining = nil;
     BOOL needExtraDrain = NO;
-    static const BOOL sLogImport = getenv("NM_LOG_IMPORT") != nullptr;
-    if (sLogImport) {
-        fprintf(stderr, "[NM-V2] no-copy import %p %llu KB: vm known %d, read-only %d, asked %u, got %u, coherency %u, token %llu\n",
-                (void *)(uintptr_t)pageBase, (unsigned long long)(pinBytes >> 10), reqVerified, reqImmutableRo, wantRo ? 1u : 3u,
-                effGpuAccess, rootInfo.coherency_mode, (unsigned long long)rootInfo.token_id);
-    }
     [_ioSurfaceRootCond lock];
     pending->_res = rootInfo;
     pending->_gpuAccessMask = effGpuAccess;
