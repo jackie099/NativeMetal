@@ -2,7 +2,7 @@
 // The two shaders in front of a post-tessellation vertex function. Metal has no shaders there: the tessellation factors come out of a
 // buffer. The GPU has the stages of Vulkan, so the vertex shader runs once per patch (one "control point") and only passes on its number,
 // and the control shader reads the factors, applies Metal's rules and writes the tessellation levels. The app's function is the evaluation
-// shader (air_stage_in.inc). Rules measured on Apple's GPU, see notes/tess/report.md.
+// shader (air_stage_in.inc). Rules measured on Apple's GPU.
 #include "air_to_nir_internal.hpp"
 
 #include <cstring>

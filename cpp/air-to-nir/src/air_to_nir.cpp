@@ -2955,7 +2955,7 @@ private:
     }
 
     // The matrix instructions of Apple's GPU, called by name: d = a * b + c, two elements of each matrix per thread. 8x8 has the lanes of
-    // simdgroup_matrix below. 4x4 are four products at once, 8 threads each: row = b2 b1, column pair = b0 (measured: notes/airsweep/work/agx).
+    // simdgroup_matrix below. 4x4 are four products at once, 8 threads each: row = b2 b1, column pair = b0 (measured).
     static bool is_agx2_matmad(const std::string &n) {
         return starts_with(n, "llvm.agx2.f32matmad") || starts_with(n, "llvm.agx2.f16matmad");
     }
@@ -6502,8 +6502,6 @@ private:
             case 7: { // FPTrunc
                 if (dst_is_bf16) out.ssa = src_is_bf16 ? s : f32_to_bf16(s);
                 else if (src_is_bf16) { nir_def *f32 = bf16_to_f32(s); out.ssa = (dbs == 32u) ? f32 : nir_f2fN(&b_, f32, dbs); }
-                // Metal rounds to nearest, the plain conversion cuts off. The exact one cannot be merged into the arithmetic before it
-                // (+1.3 % code in QuartzCore's shaders), so only kernels get it: a drawn colour differs by less than one step of 8 bits.
                 else if (dbs == 16) out.ssa = to_half(s);
                 else out.ssa = nir_f2fN(&b_, s, dbs);
                 return true;

@@ -365,9 +365,9 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         std::free(ctx);
         return NM_AIR_ERR_IR3_COMPILE_FAILED;
     }
-    // FD725: ir3_nir_opt_preamble used to end in an assertion of the predicate allocator on one QuartzCore shader, and was
-    // off for this chip until Mesa's fix 7e40a35059 came in. It matters a lot: without it a shader reads its constant buffers
-    // again for every pixel, through the texture units. NM_AIR_NO_PREAMBLE=1 switches it off again. The key has a "-nopre" then.
+    // FD725: ir3_nir_opt_preamble needs Mesa's fix 7e40a35059, or the predicate allocator stops at an assertion for one
+    // QuartzCore shader. It matters a lot: without it a shader reads its constant buffers again for every pixel, through the
+    // texture units. NM_AIR_NO_PREAMBLE=1 switches it off. The key has a "-nopre" then.
     // ir3_compiler_create() reloads this flag word, so set it after the last create. Do NOT clear compiler->has_preamble.
     if (chip_id == NM_AIR_CHIP_ADRENO_725 && std::getenv("NM_AIR_NO_PREAMBLE")) {
         ir3_shader_debug = static_cast<enum ir3_shader_debug>(ir3_shader_debug | IR3_DBG_NOPREAMBLE);
@@ -479,8 +479,8 @@ const char *nm_air_compiler_revision(void) {
         }
         std::string base(no_pre ? (no_alias ? kRevisionNoAliasRtNoPre : kRevisionAliasRtNoPre)
                                 : (no_alias ? kRevisionNoAliasRtPre : kRevisionAliasRtPre));
-        // The key names the compiler, not its code: raise this with every change that can alter a shader, and bake again
-        // (pack-ms.sh). Otherwise the phone goes on using shaders of the old compiler from its disk cache.
+        // The key names the compiler, not its code: raise this with every change that can alter a shader, and bake the
+        // prebuilt shaders again. Otherwise the phone goes on using shaders of the old compiler from its disk cache.
         base += "+pong11";
         const char *w128_env = std::getenv("NM_AIR_W128_MAX_REG");
         int w128_cap = 20;

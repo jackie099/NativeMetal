@@ -1,5 +1,5 @@
 // air_builtins.inc: Metal's saturating, high-half and averaging integer functions.
-// Part of the class in air_to_nir.cpp. Checked bit by bit against Apple's GPU: notes/metal-suite (builtin-int-*).
+// Part of the class in air_to_nir.cpp. Checked bit by bit against Apple's GPU.
 
     // Store a vector of 32-bit integers through an out argument (frexp). Part by part: the module may not have the vector's type.
     bool store_int_parts(const PointerRef &to, nir_def *v) {
