@@ -4606,6 +4606,12 @@ private:
         return nir_imm_int(&b_, static_cast<int>(u));
     }
 
+    // How many places of a vector type a thread holds. A simdgroup matrix has 64 in AIR, and each thread its own two,
+    // places 0 and 1 (get_vec_info): "matrix.thread_elements() * 0.5f" has a constant of 64 equal places.
+    uint32_t held_places(uint32_t tid) const {
+        return is_simdgroup_matrix_type(tid) ? 2u : static_cast<uint32_t>(cur_mod_->types[tid].count);
+    }
+
     AirVal materialize_constant(const AirFunction &fn, const AirConstant &c) {
         AirVal av;
         av.type_id = c.type_id;
@@ -4644,10 +4650,11 @@ private:
         }
         if (c.kind == ValueKind::ConstDataSeq) {
             const AirType &t = cur_mod_->types[c.type_id];
-            if (t.kind == TypeKind::Vector && t.count > 0 && t.count <= 16) {
+            const uint32_t held = (t.kind == TypeKind::Vector) ? held_places(c.type_id) : 0u;
+            if (held > 0u && held <= 16u) {
                 const AirType &et = cur_mod_->types[t.elem_type];
                 nir_def *lanes[16];
-                for (size_t i = 0; i < t.count; ++i) {
+                for (size_t i = 0; i < held; ++i) {
                     const uint64_t dv = i < c.data.size() ? c.data[i] : 0;
                     if (is_fp_type(t.elem_type)) {
                         lanes[i] = make_scalar_const_float(t.elem_type, dv);
@@ -4657,7 +4664,7 @@ private:
                                              : nir_imm_intN_t(&b_, dv, bs);
                     }
                 }
-                av.ssa = nir_vec(&b_, lanes, static_cast<unsigned>(t.count));
+                av.ssa = nir_vec(&b_, lanes, held);
                 return av;
             }
             if (t.kind == TypeKind::Array) {
@@ -4674,14 +4681,15 @@ private:
         }
         if (c.kind == ValueKind::ConstAggregate) {
             const AirType &t = cur_mod_->types[c.type_id];
-            if (t.kind == TypeKind::Vector && t.count > 0 && t.count <= 16) {
+            const uint32_t held = (t.kind == TypeKind::Vector) ? held_places(c.type_id) : 0u;
+            if (held > 0u && held <= 16u) {
                 nir_def *lanes[16];
-                for (size_t i = 0; i < t.count; ++i) {
+                for (size_t i = 0; i < held; ++i) {
                     AirVal ev = get_val(fn, empty_map_, i < c.elems.size() ? c.elems[i] : 0);
                     lanes[i] = ev.ssa ? nir_channel(&b_, ev.ssa, 0)
                                       : nir_imm_zero(&b_, 1, nir_bit_size_for_scalar(cur_mod_->types[t.elem_type]));
                 }
-                av.ssa = nir_vec(&b_, lanes, static_cast<unsigned>(t.count));
+                av.ssa = nir_vec(&b_, lanes, held);
                 return av;
             }
             av.is_agg = true;
