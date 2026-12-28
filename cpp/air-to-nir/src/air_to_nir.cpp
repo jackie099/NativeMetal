@@ -9641,19 +9641,8 @@ private:
             else if (contains(op, "_and."))     rop = nir_op_iand;
             else if (contains(op, "_or."))      rop = nir_op_ior;
             else if (contains(op, "_xor."))     rop = nir_op_ixor;
-            if (!is_quad && func_uses_sgm_) {
-                // Virtual 32-lane simdgroup reduction on 64/128-lane Adreno wave:
-                // XOR masks {16, 8, 4, 2, 1} stay strictly within each 32-lane half-wave.
-                out.ssa = apply_per_comp(v, [&](nir_def *c) {
-                    nir_def *acc = c;
-                    for (uint32_t mask : {16u, 8u, 4u, 2u, 1u}) {
-                        nir_def *peer = _nir_build_shuffle_xor(&b_, acc, nir_imm_int(&b_, mask));
-                        acc = nir_build_alu2(&b_, rop, acc, peer);
-                    }
-                    return acc;
-                });
-                return true;
-            }
+            // Not by shuffle_xor between pairs of lanes (upstream): it also reads lanes that do not run, in a partial group or behind a condition,
+            // and those hold anything. Wrong on the A730 for every operation (tests: simd, threadgroups of 40 and 100, some lanes).
             struct _nir_reduce_indices ridx{};
             ridx.reduction_op = static_cast<unsigned>(rop);
             ridx.cluster_size = is_quad ? 4u : (func_uses_sgm_ && !one_simdgroup_per_wave()) ? 32u : 0u;

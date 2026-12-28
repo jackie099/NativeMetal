@@ -481,7 +481,7 @@ const char *nm_air_compiler_revision(void) {
                                 : (no_alias ? kRevisionNoAliasRtPre : kRevisionAliasRtPre));
         // The key names the compiler, not its code: raise this with every change that can alter a shader, and bake the
         // prebuilt shaders again. Otherwise the phone goes on using shaders of the old compiler from its disk cache.
-        base += "+pong12";
+        base += "+pong13";
         const char *w128_env = std::getenv("NM_AIR_W128_MAX_REG");
         int w128_cap = 20;
         if (w128_env && w128_env[0]) {
