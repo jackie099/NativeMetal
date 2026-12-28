@@ -399,7 +399,7 @@ void extract_sysmem_stencil_actions(const NmRenderPassAttachmentDesc &ds,
 }
 
 // One pixel per step along the line without multisampling, as Apple's GPU draws it; a rectangle one pixel wide covers two
-// pixels at every jump of a slanted line (notes/metal-suite, lines and wireframe). Freedreno chooses the same way.
+// pixels at every jump of a slanted line. Freedreno chooses the same way.
 constexpr enum a5xx_line_mode line_mode(uint32_t sample_count) {
     return sample_count > 1u ? RECTANGULAR : BRESENHAM;
 }
@@ -4101,7 +4101,7 @@ NM_PM4_ALWAYS_INLINE NmEmitStatus emit_viewports_scissors_state_impl(
         const float yscale = -pl.height * 0.5f;
         const float yoffset = pl.origin_y + pl.height * 0.5f;
         // Metal's OpenGL mode moves only the near clip plane to z = -w; depth stays znear + z * (zfar - znear), and OpenGL
-        // passes a halved range for it. Measured on Apple's GPU: notes/metal-suite/gldepth.
+        // passes a halved range for it. Measured on Apple's GPU.
         const float zscale = pl.zfar - pl.znear;
         const float zoffset = pl.znear;
 

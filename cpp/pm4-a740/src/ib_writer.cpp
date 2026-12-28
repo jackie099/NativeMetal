@@ -506,7 +506,7 @@ NmEmitStatus IbWriter::close_current_segment(bool emit_post_barrier, bool is_fin
     if (emit_post_barrier && limits_.emit_ib1_preamble && open_words() > 0) {
         batch_.segments.back().flags |= NM_IB_SEG_HAS_POST_BARRIER;
         if (chip_id() == NM_ADRENO725_CHIP_ID) {
-            // Stage4 segment boundary, including out-of-pass A2D writes.
+            // The end of a segment cleans the caches, also after A2D writes outside a pass.
             for (uint32_t ev : {CCU_CLEAN_COLOR, CCU_CLEAN_DEPTH, CCU_RESOLVE_CLEAN, CACHE_FLUSH7}) {
                 auto st = emit_pkt7(CP_EVENT_WRITE7, &ev, 1);
                 if (st != NM_EMIT_OK) return st;
@@ -1169,7 +1169,7 @@ NmEmitStatus IbWriter::emit_a740_cp_blit_pre_sync() {
     } scoped_guard(in_barrier_emit_);
     // CP_MEMCPY runs in the prefetch half of the command processor, which does not stop at CP_WAIT_FOR_IDLE. Without
     // CP_WAIT_FOR_ME the copy reads the first rows before the drawing ahead of it is in memory, however full the barrier is
-    // (notes/metal-suite/mscopy/rows.m; Mesa tu_device.cc does the same before it copies timestamps).
+    // (Mesa tu_device.cc does the same before it copies timestamps).
     if (barrier_wfi_done_ && (dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) == 0u) {
         return emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
     }
