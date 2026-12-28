@@ -1,6 +1,6 @@
 // NativeMetalIO.inc: Metal's fast resource loading (MTLIOCommandQueue) with normal file reads on the CPU. Uses only public Metal calls, so
-// notes/metal-suite/io can test it on Apple's GPU, too. Behaviour measured on macOS (metal-suite/io/probe.m): reading past the end of a file is no
-// error and leaves the rest of the destination alone; copyStatusToBuffer writes 8 bytes; a buffer cancelled before it runs loads nothing.
+// a test can run it on Apple's GPU, too. As measured on macOS, reading past the end of a file is no error and leaves the rest of the destination
+// alone, copyStatusToBuffer writes 8 bytes, and a buffer cancelled before it runs loads nothing.
 
 #include <compression.h>
 

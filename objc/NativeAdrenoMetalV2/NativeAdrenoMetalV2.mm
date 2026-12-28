@@ -1134,7 +1134,7 @@ static inline BOOL nm_v2_disable_multi_draw(void) {
 // Explicit NATIVE_METAL_SINGLE_SAMPLE ("0" -> NO, non-empty non-"0" -> YES) always wins.
 // Otherwise default YES on Adreno 740 (0x43050a01 / unknown) and NO on Adreno 750 (0x43051401),
 // where native 2x/4x MSAA, heap MSAA layouts, and MSAA texture copies preserve exact sample counts.
-// Adreno 730 (chip id of the "725" entry) is native too: 40 of 40 cases give the same pixels as Apple's GPU (notes/webgpu-check/msaa.m).
+// Adreno 730 (chip id of the "725" entry) is native too, with the same pixels as Apple's GPU.
 static inline BOOL nm_v2_single_sample_enabled(uint32_t chipId) {
     const char *env = getenv("NATIVE_METAL_SINGLE_SAMPLE");
     if (env != nullptr && env[0] != '\0') {
@@ -2658,7 +2658,7 @@ static void nm_v2_sample_maybe_start(void) {
 static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs);
 static void nm_v2_cpuprof_on_commit(void) {
     if (!nm_v2_is_window_server_proc()) return;
-    nm_v2_ca_refresh_live_toggles(nm_v2_uptime_ns()); // Also without ca-free-wakeup, whose hook did this before.
+    nm_v2_ca_refresh_live_toggles(nm_v2_uptime_ns()); // ca-free-wakeup, whose hook does this too, may be off.
     if (!gNmCpuProf.active.load(std::memory_order_relaxed)) {
         const uint64_t n = gNmCpuProf.pollCounter.fetch_add(1u, std::memory_order_relaxed);
         if ((n & 7u) != 0u) return;
@@ -13575,11 +13575,6 @@ static inline void nm_v2_sync_buffer_shadow_tex(__unsafe_unretained NMV2Texture 
     }
 }
 
-// WindowServer / replayd return linear capture IOSurfaces (screencapture, ScreenCaptureKit,
-// CGDisplayCreateImage) over IPC after commit/scheduled without waiting for GPU completion,
-// relying on IOGPUFamily's implicit write-fence sync inside IOSurfaceLock (absent on UniXNU).
-// Detect direct writes to non-swapchain linear IOSurfaces so the compositor waits for GPU
-// retirement + cache invalidation before signaling scheduled/returning.
 // CoreAnimation names its scan-out buffers "CA Framebuffer". On a panel without UBWC scan-out they are linear BGRA, like a
 // capture target, but nobody reads them with the CPU: the display driver flips to one only after all GPU work submitted
 // before the swap has retired. Waiting here as well stalled WindowServer's main thread for the whole GPU time of a frame.
@@ -13595,6 +13590,11 @@ static BOOL nm_v2_is_screen_buffer(__unsafe_unretained NMV2IoSurfaceRoot *root, 
     return known == 2u;
 }
 
+// WindowServer / replayd return linear capture IOSurfaces (screencapture, ScreenCaptureKit,
+// CGDisplayCreateImage) over IPC after commit/scheduled without waiting for GPU completion,
+// relying on IOGPUFamily's implicit write-fence sync inside IOSurfaceLock (absent on UniXNU).
+// Detect direct writes to non-swapchain linear IOSurfaces so the compositor waits for GPU
+// retirement + cache invalidation before signaling scheduled/returning.
 static inline BOOL nm_v2_is_ws_linear_iosurface_write(__unsafe_unretained NMV2Texture *tex) {
     const BOOL isWs = nm_v2_is_window_server_proc();
     if (__builtin_expect(!isWs && !nm_v2_is_replayd_proc(), 1)) return NO;
@@ -17288,7 +17288,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     return view;
 }
 // One slice of a multisampled texture as a single-sample texture over the same memory, for copies from and to buffers.
-// The samples of a pixel lie next to each other, in memory as in the buffer (notes/metal-suite/mscopy, Apple's GPU): a linear
+// The samples of a pixel lie next to each other, in memory as in the buffer (measured on Apple's GPU): a linear
 // surface becomes one of N times the width, a tiled one keeps its width and gets pixels of N times the size. nil if compressed.
 - (NMV2Texture *)_newSamplesAsPixelsView:(NSUInteger)slice widthScale:(NSUInteger *)outScale {
     const uint32_t samples = nm_v2_tex_hw_sample_count(self);
@@ -20661,8 +20661,6 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                 return access(d.c_str(), W_OK) == 0 ? d : std::string();
             }();
             if (!recordDir.empty()) (void)nm_air_request_save(recordDir.c_str(), cacheChipId, &cacheKey, &req);
-        }
-        if (haveKey && cacheDir) {
             if (nm_air_cache_load(cacheDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
                 ast = NM_AIR_OK;
                 cacheHit = true;
@@ -29344,12 +29342,6 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
     }
 }
 
-// v354: Hot-promote a WindowServer 'BGRA' display swapchain NMV2Texture (and any pixel-format
-// child view) to WC UBWC 4.0 once SM8650 DPU directSlot confirms its physical backing via "DPUQ".
-// Counts distinct command buffers (not per-pass) so multi-pass Frame 1 never exhausts retries
-// before DPU presentation, and covers render, blit, and compute write paths. Non-DPU targets
-// (screencapture / ScreenCaptureKit / CGDisplayCreateImage) never appear in directSlots[], so
-// they stay 100% linear and CPU-readable.
 static NMV2Lock gWsBackingLock;
 // Swap the backing in use with the waiting one.
 static void nm_v2_ws_swap_backing(NMV2DeviceState *st, NMV2Texture *tex, uint32_t layout) {
@@ -29463,6 +29455,12 @@ static bool nm_v2_ws_ubwc_demote(NMV2Texture *tex) {
     return moved;
 }
 
+// v354: Hot-promote a WindowServer 'BGRA' display swapchain NMV2Texture (and any pixel-format
+// child view) to WC UBWC 4.0 once SM8650 DPU directSlot confirms its physical backing via "DPUQ".
+// Counts distinct command buffers (not per-pass) so multi-pass Frame 1 never exhausts retries
+// before DPU presentation, and covers render, blit, and compute write paths. Non-DPU targets
+// (screencapture / ScreenCaptureKit / CGDisplayCreateImage) never appear in directSlots[], so
+// they stay 100% linear and CPU-readable.
 static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, const char *srcTag,
                                              bool presenting, bool *outCreatedNewCompanion) {
     if (outCreatedNewCompanion) *outCreatedNewCompanion = false;
@@ -34036,8 +34034,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         _csBindlessDirty = YES;
     }
 }
-// macOS 26: waits for earlier passes of the queue, for resources without hazard tracking. A fence that nobody has signalled makes the driver
-// wait for everything before it.
+// macOS 26, as in the blit encoder.
 - (void)barrierAfterQueueStages:(MTLStages)after beforeStages:(MTLStages)before {
     (void)after; (void)before;
     if (!_cmdBuf) return;
@@ -36221,8 +36218,7 @@ static void nm_draw_list_dispatch(NMV2Function *f, NSString *label, MTLSize n, c
 }
 
 @implementation NMV2RenderCommandEncoder
-// macOS 26: waits for earlier passes of the queue, for resources without hazard tracking. A fence that nobody has signalled makes the driver
-// wait for everything before it.
+// macOS 26, as in the blit encoder.
 - (void)barrierAfterQueueStages:(MTLStages)after beforeStages:(MTLStages)before {
     (void)after; (void)before;
     if (!_cmdBuf) return;
@@ -48339,8 +48335,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         const char *env = getenv("NM_DISABLE_BINNING_VS");
         sDisableBinningVsBuild = (env != nullptr && env[0] != '\0' && env[0] != '0');
     });
-    // The A730 needs it even more: its binning pass runs alone, in front of the drawing. Maps' globe spends 2 of 4.8 ms there.
-    const BOOL isA730Pso = (nm_v2_state_chip_id(st) == 0x07030002u);
+    // The A730 needs it even more: its binning pass runs alone, in front of the drawing, and can take almost half of a frame.
+    const BOOL isA730Pso = (nm_v2_state_chip_id(st) == NM_ADRENO725_CHIP_ID);
     if ((isA750Pso || isA730Pso) && !sDisableSds && !sDisableBinningVsBuild && sdsWritten > 0u && linkedFromAir &&
         vsFn->_hasAirCompiled && vsHasAirSource &&
         vsFn->_airCompiled.reflection.output_count > 1u) {
