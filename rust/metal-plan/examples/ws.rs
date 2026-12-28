@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-//! Emits a complete ABI v1.1 Phase 3 Layer 1 Sysmem 3D `CommandBatch` binary
-//! for Rust (`metal-plan`) -> C++ (`pm4-a740` ASan/UBSan) -> Mesa `cffdump` E2E verification.
+//! Emits a `CommandBatch` like a frame of the desktop: LAYERS passes over one screen-sized target, each with
+//! QUADS pairs of draws that differ only in their fragment constants. For measuring how the emitted words grow.
 
 use std::env;
 use std::fs;
@@ -20,7 +20,7 @@ use native_metal_schema::{
 fn main() {
     let out_path = env::args()
         .nth(1)
-        .expect("usage: emit_sysmem_3d_batch <out.batch>");
+        .expect("usage: ws <out.batch> <layers> <quads>");
     let as_gen = 7u64;
     let mut reg = ResourceRegistry::new(as_gen, MemoryLimits::default());
     let mut cache = CacheOwnershipTracker::default();
