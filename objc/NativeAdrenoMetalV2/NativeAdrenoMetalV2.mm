@@ -29062,13 +29062,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         gNmCpuProf.lastWaitDraws.store(_diagDrawCount, std::memory_order_relaxed);
         gNmCpuProf.lastWaitFlags.store((_submitDone ? 1u : 0u) | (_scheduledHandlersDone ? 2u : 0u) | (_completionStatePublished ? 4u : 0u), std::memory_order_relaxed);
     }
-    if ([self status] < MTLCommandBufferStatusCommitted) {
-        if (_queue) {
-            [_queue _commitBuffer:self preferInline:YES];
-        } else {
-            [self commit];
-        }
-    }
+    // As Apple's: waits until another thread commits, and never commits a buffer that another thread may still be encoding.
     [self _ensureSubmittedIfOnSubmitQueue];
     NMV2DeviceState *st = nm_v2_state(_device);
     const BOOL onPresentQ = (st && dispatch_get_specific(&kNMV2PresentQueueKey) == (__bridge void *)st);
@@ -29099,13 +29093,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         gNmCpuProf.lastWaitDraws.store(_diagDrawCount, std::memory_order_relaxed);
         gNmCpuProf.lastWaitFlags.store((_submitDone ? 1u : 0u) | (_scheduledHandlersDone ? 2u : 0u) | (_completionStatePublished ? 4u : 0u), std::memory_order_relaxed);
     }
-    if ([self status] < MTLCommandBufferStatusCommitted) {
-        if (_queue) {
-            [_queue _commitBuffer:self preferInline:YES];
-        } else {
-            [self commit];
-        }
-    }
+    // Never commits, see waitUntilScheduled.
     [self _ensureSubmittedIfOnSubmitQueue];
     NMV2DeviceState *st = nm_v2_state(_device);
     const BOOL onPresentQ = (st && dispatch_get_specific(&kNMV2PresentQueueKey) == (__bridge void *)st);
