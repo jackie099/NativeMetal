@@ -437,13 +437,6 @@
             nir_def *by = as_u32(arg(1));
             return yes(quad_read(arg(0), nir_iand_imm(&b_, is("air.quad_shuffle_rotate_down.") ? nir_iadd(&b_, lane, by) : nir_isub(&b_, lane, by), 3)));
         }
-        if ((is("air.quad_shuffle_and_fill_down.") || is("air.quad_shuffle_and_fill_up.")) && arg(0) && arg(1) && arg(2) && arg(3)) {
-            // (data, fill, delta, modulo), as in the SIMD-group form
-            nir_def *by = as_u32(arg(2)), *width = as_u32(arg(3)), *mask = nir_iadd_imm(&b_, width, -1), *in = nir_iand(&b_, lane, mask);
-            nir_def *pos = is("air.quad_shuffle_and_fill_down.") ? nir_iadd(&b_, in, by) : nir_isub(&b_, in, by);
-            nir_def *from = nir_ior(&b_, nir_iand(&b_, lane, nir_inot(&b_, mask)), nir_iand(&b_, pos, mask));
-            return yes(nir_bcsel(&b_, nir_ult(&b_, pos, width), quad_read(arg(0), from), quad_read(arg(1), from)));
-        }
         if ((is("air.quad_prefix_inclusive_") || is("air.quad_prefix_exclusive_")) && arg(0)) {
             const bool fp = contains(op, "f32") || contains(op, "f16"), product = contains(op, "_product."), inclusive = is("air.quad_prefix_inclusive_");
             nir_def *run = quad_active();

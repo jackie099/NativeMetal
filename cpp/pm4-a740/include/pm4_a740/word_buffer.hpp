@@ -27,7 +27,31 @@ public:
         return *this;
     }
     ~WordBuffer() {
+        give_back();
         if (begin_) std::allocator<uint32_t>().deallocate(begin_, capacity());
+    }
+
+    // Storage the caller lends (a window of the GPU ring): words go there until it is full, then they move home to
+    // the heap by themselves. The heap storage of before is kept for that.
+    void lend(uint32_t *words, size_t capacity_words) {
+        give_back();
+        own_ = begin_;
+        own_limit_ = limit_;
+        begin_ = end_ = room_ = words;
+        limit_ = words + capacity_words;
+        lent_ = true;
+    }
+    [[nodiscard]] bool lent() const { return lent_; }
+    // Back to the heap storage: with the words, or empty.
+    void take_home() {
+        if (lent_) reallocate(capacity());
+    }
+    void give_back() {
+        if (!lent_) return;
+        begin_ = end_ = room_ = own_;
+        limit_ = own_limit_;
+        own_ = own_limit_ = nullptr;
+        lent_ = false;
     }
 
     [[nodiscard]] size_t size() const { return static_cast<size_t>(end_ - begin_); }
@@ -55,6 +79,9 @@ public:
         std::swap(end_, o.end_);
         std::swap(room_, o.room_);
         std::swap(limit_, o.limit_);
+        std::swap(own_, o.own_);
+        std::swap(own_limit_, o.own_limit_);
+        std::swap(lent_, o.lent_);
     }
 
     // Adds `count` words and returns where the caller must write all of them.
@@ -96,8 +123,16 @@ private:
         reallocate(next);
     }
     void reallocate(size_t n) {
-        uint32_t *const p = std::allocator<uint32_t>().allocate(n);
         const size_t used = size();
+        if (lent_) {
+            const uint32_t *const words = begin_;
+            give_back();
+            if (capacity() < n) reallocate(n);
+            if (used != 0u) std::memcpy(begin_, words, used * sizeof(uint32_t));
+            room_ = end_ = begin_ + used;
+            return;
+        }
+        uint32_t *const p = std::allocator<uint32_t>().allocate(n);
         if (used != 0u) std::memcpy(p, begin_, used * sizeof(uint32_t));
         if (begin_) std::allocator<uint32_t>().deallocate(begin_, capacity());
         begin_ = p;
@@ -109,6 +144,9 @@ private:
     uint32_t *end_ = nullptr;
     uint32_t *room_ = nullptr; // end_ <= room_ <= limit_
     uint32_t *limit_ = nullptr;
+    uint32_t *own_ = nullptr; // the heap storage while another one is lent
+    uint32_t *own_limit_ = nullptr;
+    bool lent_ = false;
 };
 
 } // namespace nm::pm4

@@ -60,6 +60,81 @@ static NmEmitStatus emit(const Job &j, NmPm4LrzTracker &tracker, NmPm4SegmentedR
                                                              j.has_oq ? &j.oq : nullptr, &r);
 }
 
+// DIRECT=1: emits the job a second time as the driver does, from its parts and straight into a window of the ring, and compares: the
+// words must be those of the first way, and where the first way leaves an address open, the address must lead to the same block.
+struct Direct {
+    const NmPm4SegmentedResult &want;
+    const uint8_t *ring;
+    uint64_t iova;
+    uint32_t used;
+    int wrong = 0;
+
+    // `at`: where the block is in the ring; `base`: its first word in ib2_words (or in words, with `bit` 0)
+    void block(const uint32_t *words, uint32_t base, uint32_t count, uint32_t at, uint32_t bit) {
+        std::vector<bool> open(count);
+        for (uint32_t i = 0; i < want.ib2_patch_count; ++i) {
+            const NmPm4Ib2Patch &p = want.ib2_patches[i];
+            const uint32_t w = p.ib1_word_offset & 0x7FFFFFFFu;
+            if ((p.ib1_word_offset & 0x80000000u) != bit || w < base || w + 2u > base + count) continue;
+            uint64_t va;
+            std::memcpy(&va, ring + at + (w - base) * 4u, 8);
+            open[w - base] = open[w - base + 1u] = true;
+            if (va < iova || (va & 3u) || va + p.ib2_word_count * 4ull > iova + used || (!bit && (va & 63u))) { wrong++; continue; }
+            block(want.ib2_words + p.ib2_word_offset, p.ib2_word_offset, p.ib2_word_count, (uint32_t)(va - iova), 0x80000000u);
+        }
+        for (uint32_t i = 0; i < count; ++i) wrong += !open[i] && std::memcmp(words + i, ring + at + i * 4u, 4) != 0;
+    }
+};
+
+static NmEmitStatus emit_direct(const Job &j, NmPm4LrzTracker &tracker, NmPm4DirectRingTarget &ring, NmPm4SegmentedResult &r) {
+    NmCommandBatchHeader h;
+    std::memcpy(&h, j.batch.data(), sizeof(h));
+    const uint8_t *const b = j.batch.data();
+    const NmCommandBatchView v{h.feature_bits, h.address_space_generation, h.batch_id, h.backend_kind, h.flags, NM_PM4_VIEW_FLAG_TRUSTED_INPROCESS,
+        h.command_count, h.resource_count, h.reloc_count, h.fence_count, h.payload_bytes, (const NmCommandRecord *)(b + h.commands_offset),
+        (const NmResourceDescriptor *)(b + h.resources_offset), (const NmRelocEntry *)(b + h.relocs_offset), (const NmFenceDependency *)(b + h.fences_offset), b + h.payload_offset};
+    NmPm4EmitConfig config = j.config;
+    tracker = j.tracker;
+    config.lrz_tracker = j.has_tracker ? &tracker : nullptr;
+    return nm_pm4_a740_emit_batch_view_inprocess_borrowed_with_oq(&v, j.generation, &config, j.has_oq ? &j.oq : nullptr, &ring, &r);
+}
+
+static std::vector<uint8_t> ring_memory;
+static NmPm4DirectRingTarget ring_target() {
+    if (ring_memory.empty()) ring_memory.resize((8u << 20) + 64u);
+    NmPm4DirectRingTarget ring{};
+    ring.ring_cpu_ptr = (uint8_t *)(((uintptr_t)ring_memory.data() + 63u) & ~(uintptr_t)63u);
+    ring.ring_gpu_iova = 0x5000000000ull;
+    ring.ring_capacity_bytes = 8u << 20;
+    return ring;
+}
+
+static int compare_direct(const Job &j) {
+    static NmPm4LrzTracker tracker;
+    NmPm4SegmentedResult want, r;
+    if (emit(j, tracker, want) != NM_EMIT_OK) return 0;
+    // The second emission uses the memory of the first.
+    std::vector<uint32_t> words(want.words, want.words + want.word_count), ib2(want.ib2_words, want.ib2_words + want.ib2_word_count);
+    std::vector<NmPm4Ib2Patch> patches(want.ib2_patches, want.ib2_patches + want.ib2_patch_count);
+    want.words = words.data(); want.ib2_words = ib2.data(); want.ib2_patches = patches.data();
+    const uint32_t segments = want.segment_count, flags = segments ? want.segments[0].flags : 0u;
+    nm_pm4_a740_release_borrowed();
+    NmPm4DirectRingTarget ring = ring_target();
+    const NmEmitStatus st = emit_direct(j, tracker, ring, r);
+    if (st != NM_EMIT_OK) { std::printf("%s DIRECT: status %d\n", j.name.c_str(), (int)st); return 1; }
+    if (!ring.out_direct_used) {
+        const bool same = r.word_count == words.size() && std::memcmp(r.words, words.data(), words.size() * 4u) == 0 && segments > 1u;
+        std::printf("%s DIRECT: not used, %u segments, %s\n", j.name.c_str(), segments, same ? "same words" : "WRONG");
+        nm_pm4_a740_release_borrowed();
+        return !same;
+    }
+    Direct d{want, ring.ring_cpu_ptr, ring.ring_gpu_iova, ring.out_used_bytes};
+    d.wrong += segments != 1u || ring.out_seg_flags != flags || ring.out_ib1_bytes != words.size() * 4u;
+    if (!d.wrong) d.block(words.data(), 0u, (uint32_t)words.size(), 0u, 0u);
+    std::printf("%s DIRECT: %u bytes, %zu addresses, %s\n", j.name.c_str(), ring.out_used_bytes, patches.size(), d.wrong ? "WRONG" : "same");
+    return d.wrong != 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) return 2;
     const int rounds = std::atoi(argv[1]);
@@ -71,6 +146,8 @@ int main(int argc, char **argv) {
     }
     static NmPm4LrzTracker tracker;
     int bad = 0;
+    const bool direct = std::getenv("DIRECT") != nullptr;
+    if (direct) for (const Job &j : jobs) bad += compare_direct(j);
     for (const Job &j : jobs) {
         NmPm4SegmentedResult r;
         const NmEmitStatus st = emit(j, tracker, r);
@@ -109,7 +186,8 @@ int main(int argc, char **argv) {
                 for (size_t i = 0; i < other.size(); i += 64) other[i]++;
                 if (pace) { next += std::chrono::microseconds(std::atoi(pace)); std::this_thread::sleep_until(next); }
                 const auto t0 = std::chrono::steady_clock::now();
-                const NmEmitStatus st = emit(j, tracker, r);
+                NmPm4DirectRingTarget ring = direct ? ring_target() : NmPm4DirectRingTarget{};
+                const NmEmitStatus st = direct ? emit_direct(j, tracker, ring, r) : emit(j, tracker, r);
                 const double d = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
                 us += d;
                 all.push_back(d);

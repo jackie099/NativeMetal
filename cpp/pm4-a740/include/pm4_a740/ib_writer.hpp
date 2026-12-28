@@ -234,7 +234,22 @@ class IbWriter {
 public:
     explicit IbWriter(IbLimits limits = IbLimits{});
     IbWriter(IbLimits limits, SegmentedBatch &&recycled, bool present_only = false);
-    void reserve_words(size_t n) { batch_.words.reserve(n); }
+    void reserve_words(size_t n) {
+        if (!batch_.words.lent()) batch_.words.reserve(n);
+    }
+    // P2: Attach a pre-reserved 64B-aligned GPU ring buffer window so single-segment IB1 PM4
+    // writes directly into GPU memory (automatically spills to `batch_.words` if exceeded or split).
+    // Here the window is storage lent to `batch_.words`, so claim_words() needs no second case.
+    void attach_direct_ring(uint32_t *ring_words, uint32_t cap_words) {
+        if (ring_words && cap_words >= 1024u && batch_.words.empty() && batch_.segments.empty()) {
+            batch_.words.lend(ring_words, cap_words);
+        }
+    }
+    // Also after finish(), which leaves the words in the ring and hands out an empty `words`.
+    [[nodiscard]] bool is_direct_ring_active() const { return direct_len_ != 0u || batch_.words.lent(); }
+    [[nodiscard]] uint32_t direct_word_count() const {
+        return direct_len_ != 0u ? direct_len_ : batch_.words.lent() ? word_count() : 0u;
+    }
     // Lightweight reset for a single-segment, preamble-free, reloc-free scratch writer
     // (e.g. PerDrawSdsCtx) so per-draw SDS group recording reuses heap capacity with zero malloc/free.
     void reset_scratch(uint32_t chip_id, uint32_t max_dwords = 512u);
@@ -329,7 +344,9 @@ public:
     [[nodiscard]] uint32_t segment_count() const { return static_cast<uint32_t>(batch_.segments.size()); }
     // IB1 words emitted so far across all segments. A record-only scratch writer (one segment,
     // no preamble) uses it to mark word offsets inside a recorded GMEM draw body.
-    [[nodiscard]] uint32_t word_count() const { return static_cast<uint32_t>(batch_.words.size()); }
+    [[nodiscard]] uint32_t word_count() const {
+        return static_cast<uint32_t>(batch_.words.size());
+    }
     void patch_word(uint32_t word_index, uint32_t value) {
         if (word_index < batch_.words.size()) {
             batch_.words[word_index] = value;
@@ -692,6 +709,7 @@ public:
     void invalidate_sysmem_fast_chain() { sysmem_fast_chain_ = false; }
     [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
     [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
+    void set_batch_allow_concurrent_bin(bool allow) { batch_allow_concurrent_bin_ = allow; }
     [[nodiscard]] bool concurrent_bin_active() const { return concurrent_bin_active_; }
     // Adreno 750 Concurrent Binning BV->BR on-chip synchronization barrier (Mesa tu_cmd_buffer.cc:518-558):
     // stalls BV until BR has completed all preceding work/cache cleans before BV reads BR-produced buffers.
@@ -788,6 +806,7 @@ private:
 
     IbLimits limits_;
     SegmentedBatch batch_;
+    uint32_t direct_len_ = 0u; // words finish() left in the ring window
     bool present_only_ = false;
     bool segment_open_ = false;
     bool hw_3d_init_emitted_ = false;
@@ -795,6 +814,7 @@ private:
     uint8_t sysmem_mrt_dirty_mask_ = 0xFFu;
     bool sysmem_fast_chain_ = false;
     uint32_t sysmem_fast_gras_sc_ = 0u;
+    bool batch_allow_concurrent_bin_ = false;
     bool concurrent_bin_active_ = false;
     int8_t last_vpc_attr_gmem_ = -1; // -1 = unknown, 0 = sysmem, 1 = gmem (caches A750 VPC_ATTR_BUF_GMEM_* + CP_THREAD_CONTROL)
     bool in_barrier_emit_ = false;
