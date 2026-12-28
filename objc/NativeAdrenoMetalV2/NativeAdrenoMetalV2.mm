@@ -4576,6 +4576,7 @@ struct NMV2YCbCrCscPipeline {
     NmV2DeviceInfo _devInfo;
     uint64_t _registryID;
     dispatch_queue_t _completionQueue;
+    std::atomic<uint64_t> _completionsQueued, _completionsRun; // blocks handed to _dispatchCompletion, and those that have run
     // Runs the `_completionQueue` work instead when nm_v2_use_realtime_executors() (WindowServer).
     std::shared_ptr<nm_v2_rt_sync::RealtimeExecutor> _rtCompletionExecutor;
     BOOL _useRealtimeExecutors;
@@ -11271,10 +11272,15 @@ nmv2_ios_root_unlocked:
 }
 
 - (void)_dispatchCompletion:(dispatch_block_t)block {
+    _completionsQueued.fetch_add(1ULL, std::memory_order_acq_rel);
+    dispatch_block_t counted = ^{
+        block();
+        self->_completionsRun.fetch_add(1ULL, std::memory_order_release);
+    };
     if (_rtCompletionExecutor) {
-        _rtCompletionExecutor->enqueue(block);
+        _rtCompletionExecutor->enqueue(counted);
     } else {
-        dispatch_async(_completionQueue, block);
+        dispatch_async(_completionQueue, counted);
     }
 }
 - (BOOL)_ensureTier2HeapsLocked {
@@ -14652,6 +14658,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     BOOL _directWaitTailCommitOk;
     uint64_t _directWaitTailDirectLeaseId;
     uint64_t _directWaitDeadlineNs;
+    uint64_t _directWaitAfter; // completions queued before this one: a waiter may only finish the command buffer itself once they have run
     double _profSubmitT0;
     std::vector<NMV2ProfDispatch> _profDispatches;
 }
@@ -31158,6 +31165,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 _directWaitTailCommitOk = tailCommitOk;
                 _directWaitTailDirectLeaseId = tailDirectLeaseId;
                 _directWaitDeadlineNs = sharedWaitDeadlineNs;
+                _directWaitAfter = st->_completionsQueued.load(std::memory_order_acquire);
                 _directWaitState.store(1u, std::memory_order_release);
                 if (_waitCond) {
                     [_waitCond lock];
@@ -32178,7 +32186,10 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         }
         if (st && st->_dev && !onPresentQ && !reentrant) {
             uint8_t expected = 1u;
-            if (_directWaitState.compare_exchange_strong(expected, 2u, std::memory_order_acq_rel)) {
+            // Command buffers complete in order: with an earlier one still in the completion queue, this one waits for its turn there.
+            if (_directWaitState.load(std::memory_order_acquire) == 1u &&
+                st->_completionsRun.load(std::memory_order_acquire) >= _directWaitAfter &&
+                _directWaitState.compare_exchange_strong(expected, 2u, std::memory_order_acq_rel)) {
                 const uint64_t dwFence = _directWaitFence;
                 const int32_t dwCommitRc = _directWaitCommitRc;
                 const BOOL dwAllRetired = _directWaitAllRetired;
