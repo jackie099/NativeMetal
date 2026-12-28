@@ -80,12 +80,11 @@ void put_lstr(std::vector<uint8_t> &b, const std::string &s) {
     put_bytes(b, s.data(), s.size());
 }
 
+// A string from an array of `cap` characters, as its length and its characters: padded names were 4 MB of the prebuilt shaders.
 void put_fixed_str(std::vector<uint8_t> &b, const char *s, size_t cap) {
-    uint8_t tmp[256]{};
-    const size_t n = std::min(cap, sizeof(tmp));
-    const size_t len = strnlen(s, n > 0 ? n - 1 : 0);
-    if (len > 0) std::memcpy(tmp, s, len);
-    put_bytes(b, tmp, n);
+    const size_t len = strnlen(s, cap > 0 ? cap - 1 : 0);
+    put_u32(b, static_cast<uint32_t>(len));
+    put_bytes(b, s, len);
 }
 
 struct Reader {
@@ -139,8 +138,9 @@ struct Reader {
         return true;
     }
     bool get_fixed_str(char *dst, size_t cap) {
-        if (!get_bytes(dst, cap)) return false;
-        if (cap > 0) dst[cap - 1] = '\0';
+        uint32_t len = 0;
+        if (!get_u32(len) || len >= cap || !get_bytes(dst, len)) return false;
+        std::memset(dst + len, 0, cap - len);
         return true;
     }
 };
