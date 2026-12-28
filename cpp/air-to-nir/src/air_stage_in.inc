@@ -1,6 +1,6 @@
 // [[stage_in]] of a compute kernel: there is no fixed-function vertex fetch, so the kernel reads and converts its attributes itself,
 // as the pipeline's MTLStageInputOutputDescriptor says. Element = region origin + position / step rate; with an index buffer
-// region origin + index[position / step rate] (measured on Apple's GPU, notes/metal-suite/stagein).
+// region origin + index[position / step rate] (measured on Apple's GPU).
 uint32_t stage_in_buffers_ = 0u; // buffers it reads
 
 // Words behind the imageblock part of __nm_buf_va_table: region origin x, y, 0, 0, then one stride per buffer for dynamic layouts.

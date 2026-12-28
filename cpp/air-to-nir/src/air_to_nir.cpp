@@ -2955,7 +2955,7 @@ private:
     }
 
     // The matrix instructions of Apple's GPU, called by name: d = a * b + c, two elements of each matrix per thread. 8x8 has the lanes of
-    // simdgroup_matrix below. 4x4 are four products at once, 8 threads each: row = b2 b1, column pair = b0 (measured: notes/airsweep/work/agx).
+    // simdgroup_matrix below. 4x4 are four products at once, 8 threads each: row = b2 b1, column pair = b0 (measured).
     static bool is_agx2_matmad(const std::string &n) {
         return starts_with(n, "llvm.agx2.f32matmad") || starts_with(n, "llvm.agx2.f16matmad");
     }
@@ -6502,8 +6502,6 @@ private:
             case 7: { // FPTrunc
                 if (dst_is_bf16) out.ssa = src_is_bf16 ? s : f32_to_bf16(s);
                 else if (src_is_bf16) { nir_def *f32 = bf16_to_f32(s); out.ssa = (dbs == 32u) ? f32 : nir_f2fN(&b_, f32, dbs); }
-                // Metal rounds to nearest, the plain conversion cuts off. The exact one cannot be merged into the arithmetic before it
-                // (+1.3 % code in QuartzCore's shaders), so only kernels get it: a drawn colour differs by less than one step of 8 bits.
                 else if (dbs == 16) out.ssa = to_half(s);
                 else out.ssa = nir_f2fN(&b_, s, dbs);
                 return true;
@@ -6553,23 +6551,6 @@ private:
         nir_def *t = nir_ftrunc(&b_, x), *frac = nir_fabs(&b_, nir_fsub(&b_, x, t));
         nir_def *one = nir_bcsel(&b_, nir_flt_imm(&b_, x, 0.0), nir_imm_floatN_t(&b_, -1.0, x->bit_size), nir_imm_floatN_t(&b_, 1.0, x->bit_size));
         return nir_bcsel(&b_, nir_fge(&b_, frac, nir_imm_floatN_t(&b_, 0.5, x->bit_size)), nir_fadd(&b_, t, one), t);
-    }
-
-    // The sRGB curves of pack_float_to_srgb_unorm4x8 and unpack_unorm4x8_srgb_to_float. Alpha stays linear.
-    nir_def *srgb_curve(nir_def *v, bool encode) {
-        nir_def *c[4];
-        for (unsigned i = 0; i < 4u; ++i) {
-            nir_def *x = nir_channel(&b_, v, i);
-            if (encode) x = nir_fsat(&b_, x);
-            if (i < 3u && encode)
-                x = nir_bcsel(&b_, nir_flt_imm(&b_, x, 0.0031308), nir_fmul_imm(&b_, x, 12.92),
-                              nir_fadd_imm(&b_, nir_fmul_imm(&b_, nir_fpow(&b_, x, nir_imm_float(&b_, 1.0f / 2.4f)), 1.055), -0.055));
-            else if (i < 3u)
-                x = nir_bcsel(&b_, nir_fge(&b_, nir_imm_float(&b_, 0.04045f), x), nir_fmul_imm(&b_, x, 1.0 / 12.92),
-                              nir_fpow(&b_, nir_fmul_imm(&b_, nir_fadd_imm(&b_, x, 0.055), 1.0 / 1.055), nir_imm_float(&b_, 2.4f)));
-            c[i] = x;
-        }
-        return nir_vec4(&b_, c[0], c[1], c[2], c[3]);
     }
 
     nir_def *lower_air_convert(const std::string &name, nir_def *src) {
@@ -8319,7 +8300,6 @@ private:
         if ((starts_with(name, "air.unpack.unorm.4x8.") || starts_with(name, "air.unpack.unorm4x8.")) &&
             !args.empty() && args[0].ssa) {
             nir_def *v = nir_unpack_unorm_4x8(&b_, as_u32(args[0].ssa));
-            if (contains(name, "srgb")) v = srgb_curve(v, false);
             out.ssa = (contains(name, "f16") && opts_.allow_fp16) ? to_half(v) : v;
             return true;
         }
@@ -8327,7 +8307,6 @@ private:
             !args.empty() && args[0].ssa) {
             nir_def *v = args[0].ssa;
             if (v->bit_size == 16) v = nir_f2f32(&b_, v);
-            if (contains(name, "srgb")) v = srgb_curve(v, true);
             out.ssa = nir_pack_unorm_4x8(&b_, v);
             return true;
         }

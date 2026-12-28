@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 // Indirect command buffers: commands recorded by the CPU and replayed through an encoder's ordinary bind, draw and
-// dispatch calls. This file knows nothing about the driver, so notes/icb/shim can run the same code on Apple's encoders.
+// dispatch calls. This file knows nothing about the driver, so a test can run the same code on Apple's encoders.
 // A shader cannot write these commands: there is no GPU copy of them.
 #import <Metal/Metal.h>
 #include <memory>

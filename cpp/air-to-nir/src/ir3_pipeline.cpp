@@ -11389,7 +11389,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
 #if NM_AIR_NET
     nir_validate_shader_always(nir, "before ir3");
 #endif
-#ifdef NM_AIR_SIM   // tests/sim.cpp: runs the shader's NIR on the CPU
+#ifdef NM_AIR_SIM   // for a test that runs the shader's NIR on the CPU
     nm_air_sim(nir);
 #endif
 

@@ -190,7 +190,6 @@ typedef struct NmAirStitchGraph {
     uint32_t                   function_count;
 } NmAirStitchGraph;
 
-/* MTLStageInputOutputDescriptor of a compute pipeline, for kernels with [[stage_in]]. Clear it before use: the cache key takes all bytes. */
 // Buffer address table of a post-tessellation vertex function (bindless slot 31 of set 0), in bytes: 0 buffer addresses, 256 threadgroup
 // offsets, 400 the words of stage_in_word() (0, 1 address of the control point indices, 2 control points per patch, 4+k strides),
 // 544 NmAirTessDraw for the control shader.
@@ -220,6 +219,7 @@ typedef struct NmAirTessStage {
     uint32_t imm_vec4, imm_dwords, imm[NM_AIR_TESS_MAX_IMM];
 } NmAirTessStage;
 
+/* MTLStageInputOutputDescriptor of a compute pipeline, for kernels with [[stage_in]]. Clear it before use: the cache key takes all bytes. */
 typedef struct NmAirStageIn {
     struct { uint8_t format, buffer, pad[2]; uint32_t offset; } attr[31];        /* MTLAttributeFormat, 0: not there */
     struct { uint32_t stride, rate; uint8_t step, pad[3]; } layout[31];          /* MTLStepFunction; stride 0xffffffff: from the encoder */

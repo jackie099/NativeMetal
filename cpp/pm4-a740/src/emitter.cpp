@@ -598,8 +598,8 @@ bool pack_fb_fetch_descriptors(uint32_t chip_id, const NmRenderPassBeginPayload 
             }
         }
         uint32_t *dst = out_words.data() + i * NM_A740_BINDLESS_DESC_DWORDS;
-        // A zero GMEM address is legal on pong. Retain the null guard on
-        // ordinary application descriptors, then fix the low word for TILE6_2.
+        // The A730's GMEM starts at address 0. Keep the null check for ordinary
+        // descriptors, then fix the low word for TILE6_2.
         const bool gmem_zero = gmem_plan && tp.gpu_va == 0;
         if (gmem_zero) tp.gpu_va = 4096;
         const NmEmitStatus pst = nm_a740_pack_texture_descriptor(&tp, dst);
@@ -1423,10 +1423,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         // Colour attachments the pass actually binds (bit i = colors[i] has a texture); 0xFF = not known, mask nothing.
         uint8_t color_mask = 0xFFu;
         uint32_t draw_idx = 0u;
-        // Phase A intra-pass redundant state skip cache (zero heap allocations).
         // The bound pipeline has tessellation: its patch function runs as the domain shader.
         bool tess = false;
         uint32_t tess_prim_type = 0u;
+        // Phase A intra-pass redundant state skip cache (zero heap allocations).
         bool last_pipe_valid = false;
         uint32_t last_pipe_off = 0u;
         uint32_t last_pipe_len = 0u;

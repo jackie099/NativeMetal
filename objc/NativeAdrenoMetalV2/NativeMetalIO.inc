@@ -1,6 +1,6 @@
 // NativeMetalIO.inc: Metal's fast resource loading (MTLIOCommandQueue) with normal file reads on the CPU. Uses only public Metal calls, so
-// notes/metal-suite/io can test it on Apple's GPU, too. Behaviour measured on macOS (metal-suite/io/probe.m): reading past the end of a file is no
-// error and leaves the rest of the destination alone; copyStatusToBuffer writes 8 bytes; a buffer cancelled before it runs loads nothing.
+// a test can run it on Apple's GPU, too. As measured on macOS, reading past the end of a file is no error and leaves the rest of the destination
+// alone, copyStatusToBuffer writes 8 bytes, and a buffer cancelled before it runs loads nothing.
 
 #include <compression.h>
 
@@ -216,7 +216,8 @@ static bool nm_v2_io_pread(int fd, uint8_t *dst, uint64_t bytes, uint64_t at, ui
     NMV2IOFileHandle *f = [handle isKindOfClass:[NMV2IOFileHandle class]] ? (NMV2IOFileHandle *)handle : nil;
     [self add:^BOOL(NMV2IOCommandBuffer *c) {
         if (!f || !texture || !size.width || !size.height || !size.depth) return [c fail:@"loadTexture: bad texture, size or file"];
-        const NSUInteger total = std::max(imageBytes, rowBytes) * size.depth;
+        // 0 bytes per image: rows without a gap, as in a blit. For block formats more than needed, but never too little.
+        const NSUInteger total = (imageBytes ? std::max(imageBytes, rowBytes) : rowBytes * size.height) * size.depth;
         id<MTLBuffer> stage = total ? [c->_queue->_device newBufferWithLength:total options:MTLResourceStorageModeShared] : nil;
         if (!stage || ![f readInto:(uint8_t *)stage.contents bytes:total at:at]) return [c fail:@"loadTexture: the file could not be read"];
         return [c copy:^(id<MTLBlitCommandEncoder> e) {

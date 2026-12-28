@@ -959,8 +959,8 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
     }
 
     const bool wrote = write_all(fd, file_buf.data(), file_buf.size());
-    // WebKit's graphics process may not call fsync or F_FULLFSYNC (its sandbox answers EPERM), and a failed sync used to
-    // throw the shader away, so it was compiled again at every launch. The entry carries a SHA-256 of all its bytes: a file
+    // WebKit's graphics process may not call fsync or F_FULLFSYNC (its sandbox answers EPERM). A failed sync must
+    // not throw the shader away, or it is compiled again at every launch. The entry carries a SHA-256 of all its bytes: a file
     // torn by a crash is a miss, never a wrong shader. So the sync is best effort, and a plain one.
     if (wrote) (void)::fsync(fd);
     const bool closed = (::close(fd) == 0);
