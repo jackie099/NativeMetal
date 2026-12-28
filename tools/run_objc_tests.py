@@ -88,6 +88,7 @@ def main() -> int:
         env = os.environ.copy()
         cargo_target = Path(env.get("CARGO_TARGET_DIR") or (td_path / "cargo-target"))
         env["CARGO_TARGET_DIR"] = str(cargo_target)
+        env.setdefault("CARGO_PROFILE_DEV_OPT_LEVEL", "2")  # unoptimized, the planner overflows the submit thread's stack
 
         run(
             [
@@ -117,6 +118,9 @@ def main() -> int:
             "-Wall",
             "-Wextra",
             "-Wno-missing-field-initializers",
+            "-Wno-nullability-completeness",
+            "-Wno-unused-function",  # used only in the phone build
+            "-Wno-unused-variable",
             "-Werror",
             "-DNM_V2_HOST_TEST=1",
             *([] if with_air else ["-DNM_V2_NO_AIR_COMPILER=1"]),
@@ -190,6 +194,7 @@ def main() -> int:
                 "-framework",
                 "OSLog",
                 "-Wl,-weak_framework,IOGPU",
+                "-lcompression",
                 "-o",
                 str(bin_path),
             ]
