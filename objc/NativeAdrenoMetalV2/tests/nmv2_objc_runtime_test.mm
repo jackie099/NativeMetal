@@ -602,24 +602,39 @@ static void test_private_linear_unaligned_subrect_copy(id<MTLDevice> dev) {
     [bl copyFromTexture:a sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(1, 1, 0)
              sourceSize:MTLSizeMake(30, 30, 1) toTexture:a destinationSlice:0 destinationLevel:0
       destinationOrigin:MTLOriginMake(6, 6, 0)];
-    // The same with 4x4 blocks: rows between each other in one texture, blocks are never at odd byte offsets.
-    td.pixelFormat = MTLPixelFormatBC1_RGBA;
+    [bl endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    nm_v2_host_test_texture_swap_cpu_ptr(a, cpuA);
+    nm_v2_host_test_texture_swap_cpu_ptr(b, cpuB);
+    if (cb.error) fprintf(stderr, "linear sub-rect copy: %s\n", cb.error.localizedDescription.UTF8String);
+    assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+    printf("PASS: unaligned sub-rect copyFromTexture between private linear textures\n");
+}
+
+// The same for a block format, which is linear on chips without tiled mipmaps (A730, A740): rows between each other in
+// one texture. Blocks are never at odd byte offsets.
+static void test_private_linear_block_format_subrect_copy(id<MTLDevice> dev) {
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC1_RGBA
+                                                                                  width:256 height:256 mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> c = [dev newTextureWithDescriptor:td];
-    assert(c != nil && nm_v2_host_test_texture_layout(c) == 0);
+    assert(c != nil && nm_v2_host_test_texture_layout(c) == 0);   // NM_LAYOUT_LINEAR
     void *cpuC = nm_v2_host_test_texture_swap_cpu_ptr(c, nullptr);
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
     [bl copyFromTexture:c sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(4, 8, 0)
              sourceSize:MTLSizeMake(36, 24, 1) toTexture:c destinationSlice:0 destinationLevel:0
       destinationOrigin:MTLOriginMake(80, 16, 0)];
     [bl endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
-    nm_v2_host_test_texture_swap_cpu_ptr(a, cpuA);
-    nm_v2_host_test_texture_swap_cpu_ptr(b, cpuB);
     nm_v2_host_test_texture_swap_cpu_ptr(c, cpuC);
-
-    if (cb.error) fprintf(stderr, "linear sub-rect copy: %s\n", cb.error.localizedDescription.UTF8String);
+    if (cb.error) fprintf(stderr, "linear block format copy: %s\n", cb.error.localizedDescription.UTF8String);
     assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
-    printf("PASS: unaligned sub-rect copyFromTexture between private linear textures\n");
+    printf("PASS: sub-rect copyFromTexture inside a private linear texture of 4x4 blocks\n");
 }
 
 // A command buffer that fails must still signal the events it encoded; otherwise waiters (a later
@@ -6010,6 +6025,7 @@ int main() {
         NMV2_RUN_TEST(test_bytes_no_copy_unaligned_and_odd_length, dev);
         NMV2_RUN_TEST(test_tiled_subrect_texture_copy, dev);
         NMV2_RUN_TEST(test_private_linear_unaligned_subrect_copy, dev);
+        NMV2_RUN_TEST(test_private_linear_block_format_subrect_copy, dev);
         NMV2_RUN_TEST(test_failed_command_buffer_signals_events, dev);
         NMV2_RUN_TEST(test_fragmentless_pipeline_with_color_attachment, dev);
         NMV2_RUN_TEST(test_windowserver_linear_textures_all_geometries, dev);

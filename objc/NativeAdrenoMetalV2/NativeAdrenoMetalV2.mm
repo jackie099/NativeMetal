@@ -32209,10 +32209,9 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     }
 
     if (!s->_res.cpu_ptr || !d->_res.cpu_ptr) {
-        // Private linear textures whose region is not 4B/64B aligned (Maps' 1-byte glyph atlases), or whose rows lie
-        // between each other in one texture: the direct blit above cannot express them and there is no CPU mapping. Go
-        // through a 64B-pitched staging BO; A2D takes the x/y origins in texels, so only the level base and pitch need
-        // 64B alignment.
+        // Private linear textures whose region is not 4B/64B aligned (Maps' 1-byte glyph atlases), or overlapping
+        // ranges: the direct blit above cannot express them and there is no CPU mapping. Go through a 64B-pitched
+        // staging BO; A2D takes the x/y origins in texels, so only the level base and pitch need 64B alignment.
         if (s->_layout == NM_LAYOUT_LINEAR && d->_layout == NM_LAYOUT_LINEAR &&
             [self _stagedTiledCopyFromTexture:s sourceSlice:sourceSlice sourceLevel:sourceLevel
                                  sourceOrigin:sourceOrigin sourceSize:sourceSize
