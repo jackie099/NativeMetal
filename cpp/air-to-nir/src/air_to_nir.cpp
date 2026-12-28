@@ -6553,23 +6553,6 @@ private:
         return nir_bcsel(&b_, nir_fge(&b_, frac, nir_imm_floatN_t(&b_, 0.5, x->bit_size)), nir_fadd(&b_, t, one), t);
     }
 
-    // The sRGB curves of pack_float_to_srgb_unorm4x8 and unpack_unorm4x8_srgb_to_float. Alpha stays linear.
-    nir_def *srgb_curve(nir_def *v, bool encode) {
-        nir_def *c[4];
-        for (unsigned i = 0; i < 4u; ++i) {
-            nir_def *x = nir_channel(&b_, v, i);
-            if (encode) x = nir_fsat(&b_, x);
-            if (i < 3u && encode)
-                x = nir_bcsel(&b_, nir_flt_imm(&b_, x, 0.0031308), nir_fmul_imm(&b_, x, 12.92),
-                              nir_fadd_imm(&b_, nir_fmul_imm(&b_, nir_fpow(&b_, x, nir_imm_float(&b_, 1.0f / 2.4f)), 1.055), -0.055));
-            else if (i < 3u)
-                x = nir_bcsel(&b_, nir_fge(&b_, nir_imm_float(&b_, 0.04045f), x), nir_fmul_imm(&b_, x, 1.0 / 12.92),
-                              nir_fpow(&b_, nir_fmul_imm(&b_, nir_fadd_imm(&b_, x, 0.055), 1.0 / 1.055), nir_imm_float(&b_, 2.4f)));
-            c[i] = x;
-        }
-        return nir_vec4(&b_, c[0], c[1], c[2], c[3]);
-    }
-
     nir_def *lower_air_convert(const std::string &name, nir_def *src) {
         // Pattern: air.convert.<dst_cls>.<dst_ty>.<src_cls>.<src_ty>[.sat][_rte|_rtz|_rtp|_rtn]
         // Example: air.convert.f.f32.u.i32, air.convert.u.i32.f.f32, air.convert.f.v2f32.u.v2i16
@@ -8317,7 +8300,6 @@ private:
         if ((starts_with(name, "air.unpack.unorm.4x8.") || starts_with(name, "air.unpack.unorm4x8.")) &&
             !args.empty() && args[0].ssa) {
             nir_def *v = nir_unpack_unorm_4x8(&b_, as_u32(args[0].ssa));
-            if (contains(name, "srgb")) v = srgb_curve(v, false);
             out.ssa = (contains(name, "f16") && opts_.allow_fp16) ? to_half(v) : v;
             return true;
         }
@@ -8325,7 +8307,6 @@ private:
             !args.empty() && args[0].ssa) {
             nir_def *v = args[0].ssa;
             if (v->bit_size == 16) v = nir_f2f32(&b_, v);
-            if (contains(name, "srgb")) v = srgb_curve(v, true);
             out.ssa = nir_pack_unorm_4x8(&b_, v);
             return true;
         }

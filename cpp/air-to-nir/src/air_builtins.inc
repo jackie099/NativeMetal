@@ -149,10 +149,6 @@
         auto is = [&](const char *n) { return starts_with(op, n); };
         auto yes = [&](nir_def *r) { out.ssa = r; handled = true; return true; };
 
-        // LLVM's own saturating integer operations
-        static const struct { const char *from, *to; } kSat[] = {{"llvm.uadd.sat.", "air.add_sat.u."}, {"llvm.sadd.sat.", "air.add_sat.s."}, {"llvm.usub.sat.", "air.sub_sat.u."}, {"llvm.ssub.sat.", "air.sub_sat.s."}};
-        for (const auto &k : kSat) if (is(k.from)) { handled = lower_wide_integer_builtin(k.to + op.substr(std::strlen(k.from)), args, out); return true; }
-
         // Bit fields that Mesa's 32-bit ones cannot do
         if ((is("air.insert_bits.")) && arg(0) && arg(1) && arg(2) && arg(3) && arg(0)->bit_size != 32u && arg(0)->bit_size != 1u) {
             nir_def *base = arg(0), *ins = arg(1), *off = as_u32(arg(2)), *n = as_u32(arg(3));
