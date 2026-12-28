@@ -31487,8 +31487,12 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     }
     const uint16_t sFmt = s->_nmPixelFormat ? s->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)s->_desc.pixelFormat);
     const uint16_t dFmt = d->_nmPixelFormat ? d->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)d->_desc.pixelFormat);
-    const uint32_t bpp = nm_v2_bytes_per_pixel(sFmt);
-    if (bpp == 0 || bpp != nm_v2_bytes_per_pixel(dFmt) ||
+    // Compressed formats only between linear textures: tiled ones are staged by the caller, which counts in blocks too.
+    const BOOL bothLinear = s->_layout == NM_LAYOUT_LINEAR && d->_layout == NM_LAYOUT_LINEAR;
+    const uint32_t bpp = bothLinear ? nm_v2_block_size_bytes(sFmt) : nm_v2_bytes_per_pixel(sFmt);
+    const uint32_t bw = nm_v2_block_width(sFmt), bh = nm_v2_block_height(sFmt);
+    if (bpp == 0 || bpp != (bothLinear ? nm_v2_block_size_bytes(dFmt) : nm_v2_bytes_per_pixel(dFmt)) ||
+        bw != nm_v2_block_width(dFmt) || bh != nm_v2_block_height(dFmt) ||
         sFmt == NM_FMT_DEPTH32_FLOAT_STENCIL8 || dFmt == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
         return NO;
     }
@@ -31506,13 +31510,13 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         return YES;
     }
     if ((uint64_t)sourceSize.width > (UINT64_MAX - 63ULL) / (uint64_t)bpp) return NO;
-    const uint64_t rowBytes = (uint64_t)sourceSize.width * (uint64_t)bpp;
+    const uint64_t rowBytes = ((uint64_t)sourceSize.width + bw - 1u) / bw * (uint64_t)bpp;
+    const uint64_t rows = ((uint64_t)sourceSize.height + bh - 1u) / bh;
     const uint64_t stagePitch = (rowBytes + 63ULL) & ~63ULL;
-    if (stagePitch == 0 || stagePitch > UINT32_MAX ||
-        (uint64_t)sourceSize.height > (UINT64_MAX - 4095ULL) / stagePitch) {
+    if (stagePitch == 0 || stagePitch > UINT32_MAX || rows > (UINT64_MAX - 4095ULL) / stagePitch) {
         return NO;
     }
-    const uint64_t stageBytes = ((stagePitch * (uint64_t)sourceSize.height) + 4095ULL) & ~4095ULL;
+    const uint64_t stageBytes = ((stagePitch * rows) + 4095ULL) & ~4095ULL;
     NMV2TransientBO *stage = nm_v2_alloc_pooled_staging_bo(_cmdBuf->_device,
                                                            nullptr, 0, (size_t)stageBytes, NO);
     if (!stage || stage->_res.token_id == 0) {
@@ -32217,6 +32221,17 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     }
 
     if (!s->_res.cpu_ptr || !d->_res.cpu_ptr) {
+        // Private linear textures whose region is not 4B/64B aligned (Maps' 1-byte glyph atlases), or whose rows lie
+        // between each other in one texture: the direct blit above cannot express them and there is no CPU mapping. Go
+        // through a 64B-pitched staging BO; A2D takes the x/y origins in texels, so only the level base and pitch need
+        // 64B alignment.
+        if (s->_layout == NM_LAYOUT_LINEAR && d->_layout == NM_LAYOUT_LINEAR &&
+            [self _stagedTiledCopyFromTexture:s sourceSlice:sourceSlice sourceLevel:sourceLevel
+                                 sourceOrigin:sourceOrigin sourceSize:sourceSize
+                                    toTexture:d destinationSlice:destinationSlice
+                             destinationLevel:destinationLevel destinationOrigin:destinationOrigin]) {
+            return;
+        }
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"sub-rect linear copyFromTexture requires CPU-mapped textures");
         }
@@ -49674,6 +49689,15 @@ extern "C" id<MTLFunction> nm_v2_host_test_make_glir_function(id<MTLDevice> devi
     fn->_glirBitcodeType = bitcodeType;
     fn->_glirCompiled = NO;
     return fn;
+}
+
+// Swaps a texture's CPU mapping and returns the old one: the mock transport maps private textures too, the device does not.
+extern "C" void *nm_v2_host_test_texture_swap_cpu_ptr(id<MTLTexture> tex, void *ptr) {
+    if (![tex isKindOfClass:[NMV2Texture class]]) return nullptr;
+    NMV2Texture *t = (NMV2Texture *)tex;
+    void *old = (void *)t->_res.cpu_ptr;
+    t->_res.cpu_ptr = (decltype(t->_res.cpu_ptr))ptr;
+    return old;
 }
 
 extern "C" uint16_t nm_v2_host_test_texture_layout(id<MTLTexture> tex) {
