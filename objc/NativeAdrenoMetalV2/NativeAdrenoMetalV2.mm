@@ -51787,6 +51787,21 @@ static_assert(sizeof(NMV2ImageFilterArgumentSPI) == 24 && sizeof(NMV2ImageFilter
     });
 }
 
+// The words in the pipeline cache come from our emitter, and the compiler's revision says nothing about that code. The linker makes
+// the UUID from the contents of this image: a new build never reads the words of an old one.
+static const uint8_t *nm_v2_image_uuid(void) {
+    static const uint8_t kNone[16]{};
+    static const uint8_t *const sUuid = []() -> const uint8_t * {
+        const struct mach_header_64 *mh = (const struct mach_header_64 *)&__dso_handle; // os/log.h declares it
+        const struct load_command *lc = (const struct load_command *)(mh + 1);
+        for (uint32_t i = 0; i < mh->ncmds; ++i, lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize)) {
+            if (lc->cmd == LC_UUID) return ((const struct uuid_command *)lc)->uuid;
+        }
+        return kNone;
+    }();
+    return sUuid;
+}
+
 static const char *nm_v2_compiler_rev_str(void) {
 #if NM_V2_HAS_AIR_COMPILER
     const char *rev = nm_air_compiler_revision();
@@ -53362,6 +53377,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         };
         CC_SHA256_Update(&pctx, hdrWords, (CC_LONG)sizeof(hdrWords));
         CC_SHA256_Update(&pctx, psoCompilerRev, (CC_LONG)(strlen(psoCompilerRev) + 1u));
+        CC_SHA256_Update(&pctx, nm_v2_image_uuid(), 16u);
         CC_SHA256_Update(&pctx, cacheDigest, (CC_LONG)sizeof(cacheDigest));
         CC_SHA256_Update(&pctx, combinedShaderHash, (CC_LONG)sizeof(combinedShaderHash));
         CC_SHA256_Update(&pctx, combinedFcHash, (CC_LONG)sizeof(combinedFcHash));

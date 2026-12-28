@@ -19222,6 +19222,19 @@ int main(int argc, char **argv) {
             assert(nm::pso_cache::load(cdir.c_str(), metal_sandbox, NM_ADRENO740_CHIP_ID, key, rev, bad) ==
                    nm::pso_cache::Status::ErrCorrupt);
         }
+        // The A730's own words (other registers than the A740's), and those of its stripped binning shader, which keep the FS relocations.
+        for (uint32_t fs_flags : {p1.fs_flags, 0u}) {
+            NmRenderPipelinePayload q1 = p1, q2 = p2;
+            q1.fs_flags = q2.fs_flags = fs_flags;
+            uint32_t w1[512]{}, w2[512]{}, tmpl[512]{}, patched[512]{}, n1 = 0u, n2 = 0u;
+            assert(nm_pm4_a740_compile_pso_draw_state_for_chip(NM_ADRENO725_CHIP_ID, &q1, &mrt, &lk, &ext1, w1, 512u, &n1) == NM_EMIT_OK);
+            assert(nm_pm4_a740_compile_pso_draw_state_for_chip(NM_ADRENO725_CHIP_ID, &q2, &mrt, &lk, &ext2, w2, 512u, &n2) == NM_EMIT_OK);
+            nm::pso_cache::SdsRelocs rel{};
+            assert(n1 == n2 && std::memcmp(w1, w2, n1 * sizeof(uint32_t)) != 0);
+            assert(nm::pso_cache::extract_sds_template(w1, n1, true, q1.vs_va, ext1.vs_pvtmem_va, q1.fs_va, ext1.fs_pvtmem_va, tmpl, rel));
+            assert(nm::pso_cache::patch_sds_template(tmpl, n1, rel, true, q2.vs_va, ext2.vs_pvtmem_va, q2.fs_va, ext2.fs_pvtmem_va, patched));
+            assert(std::memcmp(patched, w2, n2 * sizeof(uint32_t)) == 0);
+        }
         std::printf("PASS: Persistent PSO disk cache PM4 SDS bit-for-bit relocation parity (sharded .nmpso + flat Seatbelt functions<u64>.data)\n");
     }
     std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/BoRefIndex/PacketCapacity/BC1toBC7-BlockDescLayoutBlit/FsPrefetchAfterPipeBind/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
