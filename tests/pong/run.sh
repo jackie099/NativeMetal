@@ -24,6 +24,7 @@ t rust-cpp "${PYTHON:-python3}" -B tools/verify_rust_cpp_e2e.py
 t metal-plan cargo test --locked -p metal-plan
 t ffi cargo test --locked -p native-metal-v2-ffi --lib
 t backend cargo test --locked -p backend-xnu-adreno
+t io-texture sh -c "xcrun clang++ -std=c++20 -fobjc-arc -w -framework Foundation -framework Metal -lcompression tests/pong/io_texture.mm -o $work/io_texture && $work/io_texture"
 [ -z "${KEEP:-}" ] || echo "logs in $work"
 [ $bad = 0 ] && echo "ALL PASS"
 exit $bad
