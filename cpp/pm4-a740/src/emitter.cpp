@@ -12069,8 +12069,8 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
     uint32_t *out_words,
     uint32_t out_capacity_words,
     uint32_t *out_word_count) {
-    return nm_pm4_a740_compile_pso_draw_state_for_chip(NM_ADRENO740_CHIP_ID,
-        pl, mrt_ext, link_ext, ext2, out_words, out_capacity_words, out_word_count);
+    return nm_pm4_a740_compile_pso_draw_state_for_chip(
+        NM_ADRENO740_CHIP_ID, pl, mrt_ext, link_ext, ext2, out_words, out_capacity_words, out_word_count);
 }
 
 NmEmitStatus nm_pm4_a740_compile_pso_draw_state_for_chip(
@@ -12090,8 +12090,8 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state_for_chip(
     try {
 #endif
         nm::pm4::IbLimits lim{};
-        lim.chip_id = chip_id;
         lim.max_segments = 1;
+        lim.chip_id = chip_id;
         lim.emit_ib1_preamble = false;
         lim.max_dwords_per_ib = 1024u;
         nm::pm4::IbWriter w(lim);
