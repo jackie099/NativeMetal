@@ -7108,7 +7108,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             const bool can_skip_empty_vsc_tiles =
                                 !sDisableVscEmptyTileSkip &&
                                 run_hw_vsc &&
-                                writer.is_a750() &&
+                                (writer.is_a750() || writer.chip_id() == NM_ADRENO725_CHIP_ID) &&
                                 vsc_plan.used_pipes > 0u &&
                                 !pass_has_any_clear &&
                                 !gmem_has_oq &&
@@ -7129,7 +7129,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 !sDisableVscEmptyTileSkip &&
                                 !sDisableVscPartialSkip &&
                                 run_hw_vsc &&
-                                writer.is_a750() &&
+                                (writer.is_a750() || writer.chip_id() == NM_ADRENO725_CHIP_ID) &&
                                 vsc_plan.used_pipes > 0u &&
                                 pass_has_any_clear &&
                                 !gmem_has_oq &&

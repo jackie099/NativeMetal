@@ -15152,6 +15152,43 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
         assert(count_events(w_a750, static_cast<uint32_t>(VSC_BINNING_END)) == 1u);
         assert(count_events(w_a750, static_cast<uint32_t>(LRZ_FLUSH_INVALIDATE)) >= 2u);
         assert(count_pkt7(w_a750, CP_SET_BIN_DATA5_OFFSET) >= 2u);
+
+        // The Adreno 730 skips empty tiles as the A750 does (NativeMetal #148, there for the A732): a pass without clears tests
+        // every tile, and each skip ends at the next tile's test or behind the last tile, never inside a packet.
+        auto skips = [&](const std::vector<uint32_t> &w) {
+            std::vector<size_t> ends;
+            uint32_t tests = 0u, landed = 0u;
+            for (size_t i = 0u; i < w.size();) {
+                if (!ends.empty() && ends.back() == i) ++landed;
+                assert(ends.empty() || ends.back() >= i || landed == ends.size());
+                const uint32_t type = w[i] >> 28u, cnt = type == 7u ? (w[i] & 0x7FFFu) : (w[i] & 0x7Fu);
+                assert(type == 7u || type == 4u);
+                const uint32_t op = type == 7u ? ((w[i] >> 16u) & 0x7Fu) : 0u;
+                if (op == static_cast<uint32_t>(CP_REG_TEST)) {
+                    ++tests;
+                    assert(((w[i + 1u] >> 18u) & 1u) == static_cast<uint32_t>(SOURCE_SCRATCH_MEM));
+                    assert(((w[i + 2u] >> 16u) & 0x7Fu) == static_cast<uint32_t>(CP_COND_REG_EXEC) && w[i + 4u] != 0u);
+                    ends.push_back(i + 5u + w[i + 4u]);
+                }
+                i += 1u + cnt;
+            }
+            assert(landed == tests);
+            return tests;
+        };
+        NmPm4PassEmitStats st_a730{};
+        const auto w_clear = run_chip(NM_ADRENO725_CHIP_ID, st_a730);
+        assert(st_a730.gmem_emitted == 1u && count_events(w_clear, static_cast<uint32_t>(VSC_BINNING_END)) == 1u);
+        assert(count_pkt7(w_clear, CP_MEM_TO_SCRATCH_MEM) == 1u && skips(w_clear) == 0u);
+        rp.colors[0].load_action = NM_LOAD_ACTION_LOAD;
+        rp.depth_stencil.load_action = NM_LOAD_ACTION_DONT_CARE;
+        rp.depth_stencil.va = 0ULL; // memoryless: such a pass stays in tile memory
+        rp.depth_stencil.size_bytes = 0ULL;
+        std::memcpy(pay.data() + rp_off, &rp, sizeof(rp));
+        blob = build_batch(as_gen, cmds, ress, {}, {}, pay);
+        const auto w_load = run_chip(NM_ADRENO725_CHIP_ID, st_a730);
+        assert(st_a730.gmem_emitted == 1u && count_events(w_load, static_cast<uint32_t>(VSC_BINNING_END)) == 1u);
+        assert(count_pkt7(w_load, CP_MEM_TO_SCRATCH_MEM) == 1u);
+        assert(skips(w_load) == count_pkt7(w_load, CP_SET_BIN_DATA5_OFFSET) && skips(w_load) >= 3u);
     }
 
     // 2b. Wave 2 H2: Dynamic VSC stream sizing (8/16/32 MiB) & A740 4-dw vs A750 5-dw BIN_DATA5_OFFSET.
