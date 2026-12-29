@@ -652,7 +652,7 @@ void test_164_hardware_and_split_regressions() {
         fill.inline_args[2] = 0xDEADBEEFULL;
         std::vector<NmRelocEntry> rels = {NmRelocEntry{0, 3, 0, ress[3].gpu_addr.va, 2, 0}};
         auto b = build_batch(as_gen, {fill}, ress, rels, {}, {});
-        NmPm4EmitConfig split_cfg{445, 64, 64, 16}; // Fits 1 chunk + preamble/post-barrier (435 dw), splits before chunk 2!
+        NmPm4EmitConfig split_cfg{449, 64, 64, 16}; // Fits 1 chunk + preamble/post-barrier (439 dw), splits before chunk 2!
         NmPm4SegmentedResult res{};
         assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, &split_cfg, &res) == NM_EMIT_OK);
         assert(res.segment_count >= 2);
@@ -676,7 +676,7 @@ void test_164_hardware_and_split_regressions() {
         fill.inline_args[2] = 0xDEADBEEFULL;
         std::vector<NmRelocEntry> rels = {NmRelocEntry{0, 3, 0, big_ress[3].gpu_addr.va, 2, 0}};
         auto b = build_batch(as_gen, {fill}, big_ress, rels, {}, {});
-        NmPm4EmitConfig split_cfg{445, 64, 64, 16}; // Fits fresh A2D chunk (428 dw), splits across 3 chunks!
+        NmPm4EmitConfig split_cfg{449, 64, 64, 16}; // Fits fresh A2D chunk (432 dw), splits across 3 chunks!
         NmPm4SegmentedResult res{};
         assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, &split_cfg, &res) == NM_EMIT_OK);
         assert(res.segment_count >= 2);

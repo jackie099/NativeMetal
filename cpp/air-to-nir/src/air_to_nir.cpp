@@ -329,9 +329,14 @@ static bool eval_const_u64(nir_def *d, uint64_t &out, unsigned chan = 0, int dep
     return false;
 }
 
+// A vector is constant only when all components have the same known value.
 static bool eval_const_bool(nir_def *d, bool &out, int depth = 0) {
     uint64_t v = 0;
     if (!eval_const_u64(d, v, 0, depth)) return false;
+    for (unsigned c = 1u; c < d->num_components; ++c) {
+        uint64_t vc = 0;
+        if (!eval_const_u64(d, vc, c, depth) || (vc != 0) != (v != 0)) return false;
+    }
     out = (v != 0);
     return true;
 }
@@ -7804,7 +7809,8 @@ private:
                     const auto *alu = nir_instr_as_alu(ins);
                     if (alu->op == nir_op_vec2 || alu->op == nir_op_vec3 || alu->op == nir_op_vec4) {
                         uint64_t v0 = 0, v1 = 0;
-                        if (eval_const_u64(alu->src[0].src.ssa, v0) && eval_const_u64(alu->src[1].src.ssa, v1)) {
+                        if (eval_const_u64(alu->src[0].src.ssa, v0, alu->src[0].swizzle[0]) &&
+                            eval_const_u64(alu->src[1].src.ssa, v1, alu->src[1].swizzle[0])) {
                             out0 = static_cast<uint32_t>(v0);
                             out1 = static_cast<uint32_t>(v1);
                             return true;

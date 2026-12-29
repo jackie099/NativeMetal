@@ -2481,6 +2481,11 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         .gfx_bindless = 0xFFu,
     ));
     if (st != NM_EMIT_OK) return st;
+    // SP_UPDATE_CNTL alone leaves descriptors in the cache (Mesa c88b6ebd38).
+    st = emit_reg32(A6XX_SP_CS_BINDLESS_INVALIDATE(.dword = 1u));
+    if (st != NM_EMIT_OK) return st;
+    st = emit_reg32(A6XX_SP_GFX_BINDLESS_INVALIDATE(.dword = 1u));
+    if (st != NM_EMIT_OK) return st;
     st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
     if (fast_prologue) {

@@ -737,8 +737,8 @@ private:
         return is_a750() ? kPostBarrierReserveDwordsA750 : kPostBarrierReserveDwordsA740;
     }
     static constexpr uint32_t kIb2AlignDwords = 16; // 64-byte alignment between IB1 & IB2 blocks
-    static constexpr uint32_t kIb1PreambleDwordsA740 = 338;
-    static constexpr uint32_t kIb1PreambleDwordsA750 = 420;
+    static constexpr uint32_t kIb1PreambleDwordsA740 = 342;
+    static constexpr uint32_t kIb1PreambleDwordsA750 = 424;
     [[nodiscard]] static uint64_t ib2_padded_dwords(uint64_t count) {
         return count == 0ULL ? 0ULL : ((count + (kIb2AlignDwords - 1ULL)) & ~uint64_t(kIb2AlignDwords - 1ULL));
     }
@@ -748,7 +748,7 @@ private:
     }
     [[nodiscard]] uint32_t ib1_preamble_dwords() const {
         if (present_only_) return 15;
-        if (profile(chip_id()).startup_cs) return 464u; // includes aligned shader
+        if (profile(chip_id()).startup_cs) return 468u; // includes aligned shader
         return is_a750() ? kIb1PreambleDwordsA750 : kIb1PreambleDwordsA740;
     }
     NmEmitStatus ensure_budget_slow(uint32_t worst_case_dwords, uint32_t new_bo_refs,
