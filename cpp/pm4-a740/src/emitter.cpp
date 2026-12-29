@@ -1755,6 +1755,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
         bool oq_hw_open = false;
         bool pass_has_ubwc_color = false;
         bool pass_raster_order_feedback = false;
+        bool pass_fb_overlap = false; // a draw that reads the pixel may cover it more than once
         bool single_prim_flush_active = false;
         bool cur_pipe_reads_fb = false;
         struct ProfDrawStat {
@@ -3025,10 +3026,11 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 if (!record_only && !pstate.binning_only) {
                     // SYSMEM passes emit explicit FB-fetch barriers before every FB-fetch draw.
                     // FLUSH_PER_OVERLAP_AND_OVERWRITE is only needed for explicit raster-order
-                    // feedback or UBWC flag-cache coherence during FB-fetch draws (LINEAR targets
-                    // have no UBWC flag buffer, and non-FB-fetch quads never self-read).
-                    const bool want_flush =
-                        pstate.pass_raster_order_feedback || (reads_fb && pstate.pass_has_ubwc_color);
+                    // feedback, for UBWC flag-cache coherence during FB-fetch draws, and for a draw
+                    // whose own primitives overlap: no barrier comes between those, on a LINEAR target
+                    // neither. Without it a 40x40 target kept 12 of 24 overlapping triangles (A730).
+                    const bool want_flush = pstate.pass_raster_order_feedback ||
+                        (reads_fb && (pstate.pass_has_ubwc_color || pstate.pass_fb_overlap));
                     if (want_flush != pstate.single_prim_flush_active) {
                         const auto fb_prim_mode =
                             dst_writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
@@ -6993,11 +6995,12 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                 st = writer.emit_a750_bv_wait_for_br(false);
                                 if (st != NM_EMIT_OK) return st;
                             }
-                            // On A740 a framebuffer read can depend on an earlier primitive
+                            // On A730 and A740 a framebuffer read can depend on an earlier primitive
                             // in this draw even without a declared raster-order group.
                             // Leave ordinary geometry and single-primitive fetch passes alone.
                             const bool gmem_fb_order = raster_order_feedback ||
-                                (writer.chip_id() == NM_ADRENO740_CHIP_ID && merged.fb_overlap);
+                                ((writer.chip_id() == NM_ADRENO740_CHIP_ID ||
+                                  writer.chip_id() == NM_ADRENO725_CHIP_ID) && merged.fb_overlap);
                             st = emit_gmem_pass_preamble(writer, rp, plan, gmem_fb_order, gmem_ccu_active,
                                                          sep_stencil_ptr, cb_pass);
                             if (st != NM_EMIT_OK) return st;
@@ -8168,6 +8171,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     }
                     cur_pass_state.pass_has_ubwc_color = pass_has_ubwc_color;
                     cur_pass_state.pass_raster_order_feedback = raster_order_feedback;
+                    cur_pass_state.pass_fb_overlap = facts.fb_overlap;
                     cur_pass_state.single_prim_flush_active = raster_order_feedback;
                     active_sysmem_samples = rp.sample_count ? rp.sample_count : 1u;
                     for (uint32_t i = 0; i < rp.color_count; ++i) {
