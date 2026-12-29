@@ -1462,7 +1462,9 @@ NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *para
     const bool mip_none = (params->mip_filter == NM_A740_MIP_NONE);
 
     const float min_lod = std::clamp(params->lod_min_clamp, 0.0f, 15.996f);
-    const float max_lod = mip_none ? 0.0f : std::clamp(params->lod_max_clamp, min_lod, 15.996f);
+    // MIPFILTER_LINEAR_FAR keeps to level 0 (Mesa fd6_texture.cc). A limit of 0 instead would hide that the picture is being shrunk, so
+    // the magnification filter would always be taken, and min_lod_clamp() above it would read zeros.
+    const float max_lod = std::clamp(params->lod_max_clamp, min_lod, 15.996f);
     const float lod_bias = std::clamp(params->lod_bias, -16.0f, 15.996f);
 
     enum a6xx_fast_border_color fast_bc = A6XX_BORDER_COLOR_0_0_0_0;

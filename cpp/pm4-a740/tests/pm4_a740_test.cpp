@@ -1527,6 +1527,14 @@ void test_layer15_a740_bindless_descriptors() {
         assert(nm_a740_pack_sampler_descriptor(&sp, desc) == NM_EMIT_OK);
         assert(desc[0] != 0u && desc[1] != 0u && desc[2] != 0u && desc[3] == 0u);
         for (int i = 4; i < 16; ++i) assert(desc[i] == 0u);
+
+        // Without smaller levels the level limits stay: only then can the chip see that a picture is shrunk and take the minification filter.
+        sp.min_filter = NM_A740_FILTER_LINEAR;
+        sp.mag_filter = NM_A740_FILTER_NEAREST;
+        sp.mip_filter = NM_A740_MIP_NONE;
+        assert(nm_a740_pack_sampler_descriptor(&sp, desc) == NM_EMIT_OK);
+        assert((desc[1] & 0x40u) != 0u);                      // MIPFILTER_LINEAR_FAR: level 0 only
+        assert(((desc[1] >> 8) & 0xfffu) == 12u * 256u);      // MAX_LOD as given
     }
 }
 
