@@ -1030,6 +1030,7 @@ static inline BOOL nm_v2_is_uint_format(uint16_t fmt) {
         case NM_FMT_RG8_UINT:
         case NM_FMT_RG16_UINT:
         case NM_FMT_RG32_UINT:
+        case NM_FMT_RGB10A2_UINT:
         case NM_FMT_RGBA8_UINT:
         case NM_FMT_RGBA16_UINT:
         case NM_FMT_RGBA32_UINT:

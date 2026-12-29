@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "native_metal/command_batch.h"
+#include "pm4_a740/a2d_formats.hpp"
 #include "pm4_a740/ib_writer.hpp"
 #include "pm4_a740/descriptors_a740.h"
 #include "pm4_a740/pm4_a740_cabi.h"
@@ -2611,7 +2612,7 @@ void test_phase3_layer5_msaa4x_resolve_and_16_viewports(const char *rd_msaa_vp16
 
     // 1. Validate GMEM blit_can_resolve matches Mesa tu_clear_blit.cc:5690-5722
     assert(nm_a740_gmem_blit_can_resolve(NM_FMT_BGRA8_UNORM) == 1);
-    assert(nm_a740_gmem_blit_can_resolve(NM_FMT_RGBA8_UNORM_SRGB) == 1);
+    assert(nm_a740_gmem_blit_can_resolve(NM_FMT_RGBA8_UNORM_SRGB) == 0);    // it would average encoded values
     assert(nm_a740_gmem_blit_can_resolve(NM_FMT_RGB10A2_UNORM) == 1);
     assert(nm_a740_gmem_blit_can_resolve(NM_FMT_RGBA16_FLOAT) == 0);
     assert(nm_a740_gmem_blit_can_resolve(NM_FMT_RG8_UNORM) == 0);
@@ -4080,6 +4081,72 @@ void test_copies_keep_every_bit() {
         }
     }
     printf("PASS: copies of RGB9E5, RGB10A2Uint and 16-bit SNORM keep every bit\n");
+}
+
+// One table tells the 2D engine what a format is (a2d_formats.hpp). The tile path had its own without 16-bit SNORM and RGB9E5: resolving them
+// went through R2D_UNORM8 and hung an Adreno 730. By the size of the red channel, like Mesa's format_to_ifmt().
+void test_a2d_format_table_and_tile_resolve() {
+    const struct { uint16_t format; uint32_t cpp, red; char kind; } all[] = {    // kind: n unorm, s snorm, f float, u uint, i sint, g sRGB
+        {NM_FMT_A8_UNORM, 1, 8, 'n'}, {NM_FMT_R8_UNORM, 1, 8, 'n'}, {NM_FMT_R8_UNORM_SRGB, 1, 8, 'g'}, {NM_FMT_R8_SNORM, 1, 8, 's'}, {NM_FMT_R8_UINT, 1, 8, 'u'},
+        {NM_FMT_R8_SINT, 1, 8, 'i'}, {NM_FMT_R16_UNORM, 2, 16, 'n'}, {NM_FMT_R16_SNORM, 2, 16, 's'}, {NM_FMT_R16_UINT, 2, 16, 'u'}, {NM_FMT_R16_SINT, 2, 16, 'i'},
+        {NM_FMT_R16_FLOAT, 2, 16, 'f'}, {NM_FMT_RG8_UNORM, 2, 8, 'n'}, {NM_FMT_RG8_UNORM_SRGB, 2, 8, 'g'}, {NM_FMT_RG8_SNORM, 2, 8, 's'}, {NM_FMT_RG8_UINT, 2, 8, 'u'},
+        {NM_FMT_RG8_SINT, 2, 8, 'i'}, {NM_FMT_B5G6R5_UNORM, 2, 5, 'n'}, {NM_FMT_A1BGR5_UNORM, 2, 5, 'n'}, {NM_FMT_ABGR4_UNORM, 2, 4, 'n'}, {NM_FMT_BGR5A1_UNORM, 2, 5, 'n'},
+        {NM_FMT_R32_UINT, 4, 32, 'u'}, {NM_FMT_R32_SINT, 4, 32, 'i'}, {NM_FMT_R32_FLOAT, 4, 32, 'f'}, {NM_FMT_RG16_UNORM, 4, 16, 'n'}, {NM_FMT_RG16_SNORM, 4, 16, 's'},
+        {NM_FMT_RG16_UINT, 4, 16, 'u'}, {NM_FMT_RG16_SINT, 4, 16, 'i'}, {NM_FMT_RG16_FLOAT, 4, 16, 'f'}, {NM_FMT_RGBA8_UNORM, 4, 8, 'n'}, {NM_FMT_RGBA8_UNORM_SRGB, 4, 8, 'g'},
+        {NM_FMT_RGBA8_SNORM, 4, 8, 's'}, {NM_FMT_RGBA8_UINT, 4, 8, 'u'}, {NM_FMT_RGBA8_SINT, 4, 8, 'i'}, {NM_FMT_BGRA8_UNORM, 4, 8, 'n'}, {NM_FMT_BGRA8_UNORM_SRGB, 4, 8, 'g'},
+        {NM_FMT_RGB10A2_UNORM, 4, 10, 'n'}, {NM_FMT_RGB10A2_UINT, 4, 10, 'u'}, {NM_FMT_BGR10A2_UNORM, 4, 10, 'n'}, {NM_FMT_RG11B10_FLOAT, 4, 11, 'f'}, {NM_FMT_RGB9E5_FLOAT, 4, 9, 'f'},
+        {NM_FMT_RG32_UINT, 8, 32, 'u'}, {NM_FMT_RG32_SINT, 8, 32, 'i'}, {NM_FMT_RG32_FLOAT, 8, 32, 'f'}, {NM_FMT_RGBA16_UNORM, 8, 16, 'n'}, {NM_FMT_RGBA16_SNORM, 8, 16, 's'},
+        {NM_FMT_RGBA16_UINT, 8, 16, 'u'}, {NM_FMT_RGBA16_SINT, 8, 16, 'i'}, {NM_FMT_RGBA16_FLOAT, 8, 16, 'f'}, {NM_FMT_RGBA32_UINT, 16, 32, 'u'}, {NM_FMT_RGBA32_SINT, 16, 32, 'i'},
+        {NM_FMT_RGBA32_FLOAT, 16, 32, 'f'},
+    };
+    uint32_t resolved = 0;
+    for (const auto &f : all) {
+        const bool whole = f.kind == 'u' || f.kind == 'i';
+        const uint32_t ifmt = f.kind == 'g' ? R2D_UNORM8_SRGB
+                              : f.red <= 8  ? (whole ? R2D_INT8 : R2D_UNORM8)
+                              : f.red <= 11 ? (whole ? R2D_INT16 : R2D_FLOAT16)
+                              : f.red == 16 ? (whole ? R2D_INT16 : f.kind == 'f' ? R2D_FLOAT16 : R2D_FLOAT32)
+                                            : (whole ? R2D_INT32 : R2D_FLOAT32);
+        const uint32_t output = f.kind == 'u' ? OUTPUT_IFMT_2D_UINT : f.kind == 'i' ? OUTPUT_IFMT_2D_SINT : OUTPUT_IFMT_2D_FLOAT;
+        if (nm::pm4::a2d_ifmt(f.format) != ifmt || nm::pm4::a2d_output_ifmt(f.format) != output) printf("format %u\n", f.format);
+        assert(nm::pm4::a2d_ifmt(f.format) == ifmt && nm::pm4::a2d_output_ifmt(f.format) == output);
+        if (whole) continue;    // Metal does not resolve integers
+        // The store of a 4x picture out of the tiles, for every format that the quick event cannot average
+        NmRenderPassBeginPayload rp{};
+        rp.render_mode = NM_RENDER_MODE_GMEM;
+        rp.render_width = rp.render_height = 64;
+        rp.sample_count = 4;
+        rp.color_count = 1;
+        rp.colors[0].va = 0x0000000182000000ULL;
+        rp.colors[0].size_bytes = 0x400000;
+        rp.colors[0].width = rp.colors[0].height = 64;
+        rp.colors[0].stride_bytes = 256 * 4 * f.cpp;
+        rp.colors[0].pixel_format = f.format;
+        rp.colors[0].layout = NM_LAYOUT_TILED_6_3;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_MULTISAMPLE_RESOLVE;
+        NmRenderPassAttachmentDesc to = rp.colors[0];
+        to.va = 0x0000000182400000ULL;
+        to.stride_bytes = 256 * f.cpp;
+        to.load_action = NM_LOAD_ACTION_DONT_CARE;
+        to.store_action = NM_STORE_ACTION_STORE;
+        NmA740GmemTilePlan plan{};
+        assert(nm_a740_plan_gmem_tiles_mrt_for_chip(NM_ADRENO740_CHIP_ID, &rp, &to, 1u, &plan) == NM_EMIT_OK);
+        nm::pm4::IbWriter w;
+        assert(w.ensure_budget(256u, 0u, 0u, 0u) == NM_EMIT_OK);
+        assert(nm::pm4::emit_gmem_tile_end_mrt(w, rp, plan, &to, 1u) == NM_EMIT_OK);
+        nm::pm4::SegmentedBatch sb;
+        assert(w.finish(sb) == NM_EMIT_OK);
+        const std::vector<uint32_t> words(sb.words.begin(), sb.words.end());
+        uint32_t v = 0;
+        const bool by_2d = ::last_reg_value(words, REG_A6XX_RB_A2D_BLT_CNTL, &v);
+        assert(by_2d == !nm_a740_gmem_blit_can_resolve(f.format));
+        if (!by_2d) continue;
+        assert((v & A6XX_RB_A2D_BLT_CNTL_IFMT__MASK) >> A6XX_RB_A2D_BLT_CNTL_IFMT__SHIFT == ifmt);
+        ++resolved;
+    }
+    assert(resolved >= 20);
+    printf("PASS: 2D engine formats by Mesa's rule, %u of them resolved out of tiles\n", resolved);
 }
 
 void test_240_silicon_audit_regressions() {
@@ -16382,6 +16449,7 @@ int main(int argc, char **argv) {
     test_240_silicon_audit_regressions();
     test_ycbcr422_blit_copies_are_raw_16bit();
     test_copies_keep_every_bit();
+    test_a2d_format_table_and_tile_resolve();
     test_phase5a_gmem_pass_fusion_and_negatives(rd_fusion);
     test_p0_1_full_linkage_and_fs_sysvals(rd_p01);
     test_stage_b_run3_blend_and_vertex_formats();

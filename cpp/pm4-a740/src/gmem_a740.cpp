@@ -4,6 +4,7 @@
 // (`tu_cmd_buffer.cc`, `tu_clear_blit.cc`, `tu_pass.cc`, `fd6_gmem_cache.h`, `freedreno_devices.py`)
 // and golden A740 captures (`05_ycbcr_video__pid661__sub1.txt:481`).
 
+#include "pm4_a740/a2d_formats.hpp"
 #include "pm4_a740/gmem_a740.h"
 #include "pm4_a740/ib_writer.hpp"
 #include "pm4_a740/ubwc_a740.h"
@@ -1047,82 +1048,6 @@ NmEmitStatus emit_resolve_mem_blit(nm::pm4::IbWriter &writer,
     return emit_event_write7(writer, CCU_RESOLVE);
 }
 
-enum a6xx_2d_ifmt map_gmem_a2d_ifmt(uint16_t fmt, bool srgb) {
-    if (srgb) return R2D_UNORM8_SRGB;
-    switch (fmt) {
-        case NM_FMT_R8_SNORM:
-        case NM_FMT_RG8_SNORM:
-        case NM_FMT_RGBA8_SNORM:
-            // Mesa tu_clear_blit.cc:196-197 (#240.4): SNORM8 uses R2D_UNORM8 (never R2D_SNORM8).
-            return R2D_UNORM8;
-        case NM_FMT_R8_UINT:
-        case NM_FMT_R8_SINT:
-        case NM_FMT_RG8_UINT:
-        case NM_FMT_RG8_SINT:
-        case NM_FMT_RGBA8_UINT:
-        case NM_FMT_RGBA8_SINT:
-            return R2D_INT8;
-        case NM_FMT_R16_UINT:
-        case NM_FMT_R16_SINT:
-        case NM_FMT_RG16_UINT:
-        case NM_FMT_RG16_SINT:
-        case NM_FMT_RGBA16_UINT:
-        case NM_FMT_RGBA16_SINT:
-            return R2D_INT16;
-        case NM_FMT_R32_UINT:
-        case NM_FMT_R32_SINT:
-        case NM_FMT_RG32_UINT:
-        case NM_FMT_RG32_SINT:
-        case NM_FMT_RGBA32_UINT:
-        case NM_FMT_RGBA32_SINT:
-            return R2D_INT32;
-        case NM_FMT_R16_FLOAT:
-        case NM_FMT_RG16_FLOAT:
-        case NM_FMT_RGBA16_FLOAT:
-        case NM_FMT_RGB10A2_UNORM:
-        case NM_FMT_BGR10A2_UNORM:
-        case NM_FMT_RG11B10_FLOAT:
-            return R2D_FLOAT16;
-        case NM_FMT_R16_UNORM:
-        case NM_FMT_RG16_UNORM:
-        case NM_FMT_RGBA16_UNORM:
-        case NM_FMT_R32_FLOAT:
-        case NM_FMT_RG32_FLOAT:
-        case NM_FMT_RGBA32_FLOAT:
-            return R2D_FLOAT32;
-        default:
-            return R2D_UNORM8;
-    }
-}
-
-enum a6xx_sp_a2d_output_ifmt_type map_gmem_a2d_output_ifmt_type(uint16_t fmt) {
-    switch (fmt) {
-        case NM_FMT_R8_UINT:
-        case NM_FMT_R16_UINT:
-        case NM_FMT_RG8_UINT:
-        case NM_FMT_R32_UINT:
-        case NM_FMT_RG16_UINT:
-        case NM_FMT_RGBA8_UINT:
-        case NM_FMT_RGB10A2_UINT:
-        case NM_FMT_RG32_UINT:
-        case NM_FMT_RGBA16_UINT:
-        case NM_FMT_RGBA32_UINT:
-            return OUTPUT_IFMT_2D_UINT;
-        case NM_FMT_R8_SINT:
-        case NM_FMT_R16_SINT:
-        case NM_FMT_RG8_SINT:
-        case NM_FMT_R32_SINT:
-        case NM_FMT_RG16_SINT:
-        case NM_FMT_RGBA8_SINT:
-        case NM_FMT_RG32_SINT:
-        case NM_FMT_RGBA16_SINT:
-        case NM_FMT_RGBA32_SINT:
-            return OUTPUT_IFMT_2D_SINT;
-        default:
-            return OUTPUT_IFMT_2D_FLOAT;
-    }
-}
-
 // Match Mesa 85fda3b36405 tu_clear_blit.cc:5983-6081 (`store_cp_blit`):
 // Resolves MSAA GMEM (TILE6_2 @ NM_ADRENO740_GMEM_BASE + gmem_offset) into a 1x Sysmem target
 // (Linear, TILE6_3, or UBWC 4.0) via A2D CP_BLIT with SAMPLES_AVERAGE = true.
@@ -1154,7 +1079,7 @@ NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
     const auto sp_hw_fmt = (dst_hw_fmt == FMT6_10_10_10_2_UNORM_DEST)
         ? FMT6_16_16_16_16_FLOAT
         : dst_hw_fmt;
-    const auto dst_ifmt = map_gmem_a2d_ifmt(dst_1x.pixel_format, dst_srgb);
+    const auto dst_ifmt = nm::pm4::a2d_ifmt(dst_1x.pixel_format);
 
     const bool dst_ubwc = (dst_1x.layout == NM_LAYOUT_UBWC_4);
     NmA740Ubwc4Layout ubwc{};
@@ -1226,7 +1151,7 @@ NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
     st = writer.emit_reg32(SP_A2D_OUTPUT_INFO(
         A7XX,
         .half_precision = dst_half_prec,
-        .ifmt_type = map_gmem_a2d_output_ifmt_type(dst_1x.pixel_format),
+        .ifmt_type = nm::pm4::a2d_output_ifmt(dst_1x.pixel_format),
         .color_format = sp_hw_fmt,
         .srgb = dst_srgb,
         .mask = 0xFu));
@@ -1316,16 +1241,15 @@ int nm_a740_gmem_color_store_uses_cp_blit(const NmRenderPassAttachmentDesc *att,
 }
 
 int nm_a740_gmem_blit_can_resolve(uint16_t pixel_format) {
-    // Exact match to Mesa 85fda3b36405 tu_clear_blit.cc:5690-5722 (`blit_can_resolve`):
-    // BLIT_EVENT_STORE hardware averages <= 10-bit unsigned normalized color formats only
-    // (excludes RGBA16_FLOAT > 10b and RG8_UNORM HW quirk — those use A2D MSAA resolve).
+    // Mesa 85fda3b36405 tu_clear_blit.cc:5690-5722 (`blit_can_resolve`): BLIT_EVENT_STORE hardware averages <= 10-bit unsigned
+    // normalized color formats only (excludes RGBA16_FLOAT > 10b and RG8_UNORM HW quirk, those use A2D MSAA resolve).
+    // Unlike Mesa not for sRGB: it averages the encoded values, so edges come out darker than from an Apple GPU, which averages light, and
+    // than from our own direct path.
     switch (pixel_format) {
         case NM_FMT_A8_UNORM:
         case NM_FMT_R8_UNORM:
         case NM_FMT_RGBA8_UNORM:
-        case NM_FMT_RGBA8_UNORM_SRGB:
         case NM_FMT_BGRA8_UNORM:
-        case NM_FMT_BGRA8_UNORM_SRGB:
         case NM_FMT_RGB10A2_UNORM:
         case NM_FMT_BGR10A2_UNORM:
             return 1;

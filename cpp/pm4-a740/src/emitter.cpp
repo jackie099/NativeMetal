@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#include "pm4_a740/a2d_formats.hpp"
 #include "pm4_a740/descriptors_a740.h"
 #include "pm4_a740/fail_site.hpp"
 #include "pm4_a740/ib_writer.hpp"
@@ -631,7 +632,7 @@ bool pack_fb_fetch_descriptors(uint32_t chip_id, const NmRenderPassBeginPayload 
 enum a6xx_format map_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
                                   enum a6xx_2d_ifmt &ifmt_out, bool &srgb_out) {
     swap_out = WZYX;
-    ifmt_out = R2D_UNORM8;
+    ifmt_out = nm::pm4::a2d_ifmt(fmt);
     srgb_out = false;
     switch (fmt) {
         case NM_FMT_A8_UNORM:
@@ -639,48 +640,36 @@ enum a6xx_format map_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
         case NM_FMT_R8_UNORM:
             return FMT6_8_UNORM;
         case NM_FMT_R8_UNORM_SRGB:
-            ifmt_out = R2D_UNORM8_SRGB;
             srgb_out = true;
             return FMT6_8_UNORM;
         case NM_FMT_R8_SNORM:
-            // Mesa tu_clear_blit.cc:196-197 (#240.4): SNORM8 uses R2D_UNORM8 (never R2D_SNORM8).
             return FMT6_8_SNORM;
         case NM_FMT_R8_UINT:
         case NM_FMT_STENCIL8:
-            ifmt_out = R2D_INT8;
             return FMT6_8_UINT;
         case NM_FMT_R8_SINT:
-            ifmt_out = R2D_INT8;
             return FMT6_8_SINT;
         case NM_FMT_R16_UNORM:
         case NM_FMT_DEPTH16_UNORM:
-            ifmt_out = R2D_FLOAT32;
             return FMT6_16_UNORM;
         case NM_FMT_R16_SNORM:
-            ifmt_out = R2D_FLOAT32;
             return FMT6_16_SNORM;
         case NM_FMT_R16_UINT:
-            ifmt_out = R2D_INT16;
             return FMT6_16_UINT;
         case NM_FMT_R16_SINT:
-            ifmt_out = R2D_INT16;
             return FMT6_16_SINT;
         case NM_FMT_R16_FLOAT:
-            ifmt_out = R2D_FLOAT16;
             return FMT6_16_FLOAT;
         case NM_FMT_RG8_UNORM:
             return FMT6_8_8_UNORM;
         case NM_FMT_RG8_UNORM_SRGB:
-            ifmt_out = R2D_UNORM8_SRGB;
             srgb_out = true;
             return FMT6_8_8_UNORM;
         case NM_FMT_RG8_SNORM:
             return FMT6_8_8_SNORM;
         case NM_FMT_RG8_UINT:
-            ifmt_out = R2D_INT8;
             return FMT6_8_8_UINT;
         case NM_FMT_RG8_SINT:
-            ifmt_out = R2D_INT8;
             return FMT6_8_8_SINT;
         case NM_FMT_B5G6R5_UNORM:
             swap_out = WXYZ;
@@ -695,100 +684,72 @@ enum a6xx_format map_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
             swap_out = WXYZ;
             return FMT6_5_5_5_1_UNORM;
         case NM_FMT_R32_UINT:
-            ifmt_out = R2D_INT32;
             return FMT6_32_UINT;
         case NM_FMT_R32_SINT:
-            ifmt_out = R2D_INT32;
             return FMT6_32_SINT;
         case NM_FMT_R32_FLOAT:
         case NM_FMT_DEPTH32_FLOAT:
-            ifmt_out = R2D_FLOAT32;
             return FMT6_32_FLOAT;
         case NM_FMT_RG16_UNORM:
-            ifmt_out = R2D_FLOAT32;
             return FMT6_16_16_UNORM;
         case NM_FMT_RG16_SNORM:
-            ifmt_out = R2D_FLOAT32;
             return FMT6_16_16_SNORM;
         case NM_FMT_RG16_UINT:
-            ifmt_out = R2D_INT16;
             return FMT6_16_16_UINT;
         case NM_FMT_RG16_SINT:
-            ifmt_out = R2D_INT16;
             return FMT6_16_16_SINT;
         case NM_FMT_RG16_FLOAT:
-            ifmt_out = R2D_FLOAT16;
             return FMT6_16_16_FLOAT;
         case NM_FMT_RGBA8_UNORM:
             return FMT6_8_8_8_8_UNORM;
         case NM_FMT_RGBA8_UNORM_SRGB:
-            ifmt_out = R2D_UNORM8_SRGB;
             srgb_out = true;
             return FMT6_8_8_8_8_UNORM;
         case NM_FMT_RGBA8_SNORM:
             return FMT6_8_8_8_8_SNORM;
         case NM_FMT_RGBA8_UINT:
-            ifmt_out = R2D_INT8;
             return FMT6_8_8_8_8_UINT;
         case NM_FMT_RGBA8_SINT:
-            ifmt_out = R2D_INT8;
             return FMT6_8_8_8_8_SINT;
         case NM_FMT_BGRA8_UNORM:
             swap_out = WXYZ;
             return FMT6_8_8_8_8_UNORM;
         case NM_FMT_BGRA8_UNORM_SRGB:
             swap_out = WXYZ;
-            ifmt_out = R2D_UNORM8_SRGB;
             srgb_out = true;
             return FMT6_8_8_8_8_UNORM;
         case NM_FMT_RGB10A2_UNORM:
-            ifmt_out = R2D_FLOAT16;
             return FMT6_10_10_10_2_UNORM_DEST;
         case NM_FMT_RGB10A2_UINT:
-            ifmt_out = R2D_INT16;
             return FMT6_10_10_10_2_UINT;
         case NM_FMT_BGR10A2_UNORM:
             swap_out = WXYZ;
-            ifmt_out = R2D_FLOAT16;
             return FMT6_10_10_10_2_UNORM_DEST;
         case NM_FMT_RG11B10_FLOAT:
-            ifmt_out = R2D_FLOAT16;
             return FMT6_11_11_10_FLOAT;
         case NM_FMT_RGB9E5_FLOAT:
-            ifmt_out = R2D_FLOAT16; // tu_clear_blit.cc format_to_ifmt
             return FMT6_9_9_9_E5_FLOAT;
         case NM_FMT_RG32_UINT:
-            ifmt_out = R2D_INT32;
             return FMT6_32_32_UINT;
         case NM_FMT_RG32_SINT:
-            ifmt_out = R2D_INT32;
             return FMT6_32_32_SINT;
         case NM_FMT_RG32_FLOAT:
-            ifmt_out = R2D_FLOAT32;
             return FMT6_32_32_FLOAT;
         case NM_FMT_RGBA16_UNORM:
-            ifmt_out = R2D_FLOAT32;
             return FMT6_16_16_16_16_UNORM;
         case NM_FMT_RGBA16_SNORM:
-            ifmt_out = R2D_FLOAT32;
             return FMT6_16_16_16_16_SNORM;
         case NM_FMT_RGBA16_UINT:
-            ifmt_out = R2D_INT16;
             return FMT6_16_16_16_16_UINT;
         case NM_FMT_RGBA16_SINT:
-            ifmt_out = R2D_INT16;
             return FMT6_16_16_16_16_SINT;
         case NM_FMT_RGBA16_FLOAT:
-            ifmt_out = R2D_FLOAT16;
             return FMT6_16_16_16_16_FLOAT;
         case NM_FMT_RGBA32_UINT:
-            ifmt_out = R2D_INT32;
             return FMT6_32_32_32_32_UINT;
         case NM_FMT_RGBA32_SINT:
-            ifmt_out = R2D_INT32;
             return FMT6_32_32_32_32_SINT;
         case NM_FMT_RGBA32_FLOAT:
-            ifmt_out = R2D_FLOAT32;
             return FMT6_32_32_32_32_FLOAT;
         default:
             return FMT6_NONE;
@@ -966,42 +927,6 @@ uint32_t pixel_format_bpp(uint16_t fmt) {
     }
 }
 
-enum a6xx_sp_a2d_output_ifmt_type map_a2d_output_ifmt_type(uint16_t fmt) {
-    switch (fmt) {
-        case NM_FMT_R8_UINT:
-        case NM_FMT_STENCIL8:
-        case NM_FMT_R16_UINT:
-        case NM_FMT_RG8_UINT:
-        case NM_FMT_R32_UINT:
-        case NM_FMT_RG16_UINT:
-        case NM_FMT_RGBA8_UINT:
-        case NM_FMT_RGB10A2_UINT:
-        case NM_FMT_RG32_UINT:
-        case NM_FMT_RGBA16_UINT:
-        case NM_FMT_RGBA32_UINT:
-            return OUTPUT_IFMT_2D_UINT;
-        case NM_FMT_R8_SINT:
-        case NM_FMT_R16_SINT:
-        case NM_FMT_RG8_SINT:
-        case NM_FMT_R32_SINT:
-        case NM_FMT_RG16_SINT:
-        case NM_FMT_RGBA8_SINT:
-        case NM_FMT_RG32_SINT:
-        case NM_FMT_RGBA16_SINT:
-        case NM_FMT_RGBA32_SINT:
-            return OUTPUT_IFMT_2D_SINT;
-        default:
-            return OUTPUT_IFMT_2D_FLOAT;
-    }
-}
-
-// Mesa 85fda3b36405 tu_clear_blit.cc:798 (#240.4): half_precision is strictly fp16 / rg11b10f
-// (false for RGB10A2_UNORM).
-bool map_a2d_is_half_precision(uint16_t fmt) {
-    return fmt == NM_FMT_R16_FLOAT || fmt == NM_FMT_RG16_FLOAT ||
-           fmt == NM_FMT_RGBA16_FLOAT || fmt == NM_FMT_RG11B10_FLOAT;
-}
-
 // Mesa 85fda3b36405 tu_clear_blit.cc:2289-2294 (#240.4): raw A2D copies must reinterpret SNORM
 // as UNORM so hardware does not clamp 0x80 (-128) -> 0x81 (-127), and 0x8000 -> 0x8001 likewise.
 enum a6xx_format map_a2d_raw_copy_fmt(enum a6xx_format hw_fmt) {
@@ -1086,8 +1011,8 @@ bool plan_b2t_t2b_a2d(bool b2t,
         out.copy_hw_fmt = default_copy_fmt;
         out.raw_ifmt = default_raw_ifmt;
         out.sp_fmt = map_a2d_sp_fmt(default_copy_fmt);
-        out.sp_ifmt_type = map_a2d_output_ifmt_type(cp.pixel_format);
-        out.sp_half_precision = map_a2d_is_half_precision(cp.pixel_format);
+        out.sp_ifmt_type = nm::pm4::a2d_output_ifmt(cp.pixel_format);
+        out.sp_half_precision = nm::pm4::a2d_is_half(cp.pixel_format);
         out.fmt_swap = fmt_swap;
         return true;
     }
@@ -1159,8 +1084,8 @@ bool plan_b2t_t2b_a2d(bool b2t,
         out.copy_hw_fmt = default_copy_fmt;
         out.raw_ifmt = default_raw_ifmt;
         out.sp_fmt = map_a2d_sp_fmt(default_copy_fmt);
-        out.sp_ifmt_type = map_a2d_output_ifmt_type(cp.pixel_format);
-        out.sp_half_precision = map_a2d_is_half_precision(cp.pixel_format);
+        out.sp_ifmt_type = nm::pm4::a2d_output_ifmt(cp.pixel_format);
+        out.sp_half_precision = nm::pm4::a2d_is_half(cp.pixel_format);
         out.fmt_swap = fmt_swap;
         return true;
     }
@@ -1188,8 +1113,8 @@ bool plan_b2t_t2b_a2d(bool b2t,
         out.copy_hw_fmt = default_copy_fmt;
         out.raw_ifmt = default_raw_ifmt;
         out.sp_fmt = map_a2d_sp_fmt(default_copy_fmt);
-        out.sp_ifmt_type = map_a2d_output_ifmt_type(cp.pixel_format);
-        out.sp_half_precision = map_a2d_is_half_precision(cp.pixel_format);
+        out.sp_ifmt_type = nm::pm4::a2d_output_ifmt(cp.pixel_format);
+        out.sp_half_precision = nm::pm4::a2d_is_half(cp.pixel_format);
         out.fmt_swap = fmt_swap;
         return true;
     }
@@ -9883,8 +9808,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
 
                 st = writer.emit_reg32(SP_A2D_OUTPUT_INFO(
                     A7XX,
-                    .half_precision = map_a2d_is_half_precision(fmt),
-                    .ifmt_type = map_a2d_output_ifmt_type(fmt),
+                    .half_precision = nm::pm4::a2d_is_half(fmt),
+                    .ifmt_type = nm::pm4::a2d_output_ifmt(fmt),
                     .color_format = map_a2d_sp_fmt(hw_fmt),
                     .srgb = srgb,
                     .mask = 0xFu));
@@ -10652,8 +10577,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
 
                 const auto sp_out = SP_A2D_OUTPUT_INFO(
                     A7XX,
-                    .half_precision = map_a2d_is_half_precision(dst_fmt),
-                    .ifmt_type = map_a2d_output_ifmt_type(dst_fmt),
+                    .half_precision = nm::pm4::a2d_is_half(dst_fmt),
+                    .ifmt_type = nm::pm4::a2d_output_ifmt(dst_fmt),
                     .color_format = map_a2d_sp_fmt(hw_dst_fmt),
                     .srgb = dst_srgb,
                     .mask = 0xFu,
@@ -10893,8 +10818,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                         if (st != NM_EMIT_OK) return st;
                         st = writer.emit_reg32(SP_A2D_OUTPUT_INFO(
                             A7XX,
-                            .half_precision = map_a2d_is_half_precision(mp.pixel_format),
-                            .ifmt_type = map_a2d_output_ifmt_type(mp.pixel_format),
+                            .half_precision = nm::pm4::a2d_is_half(mp.pixel_format),
+                            .ifmt_type = nm::pm4::a2d_output_ifmt(mp.pixel_format),
                             .color_format = hw_sp_fmt,
                             .srgb = srgb,
                             .mask = 0xFu));
