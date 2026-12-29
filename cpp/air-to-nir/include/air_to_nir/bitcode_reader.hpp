@@ -14,6 +14,10 @@ namespace nm::air {
 // preserving typed pointers, half (FP16) types, constants, functions, CFG, and !air.* metadata.
 bool parse_air_bitcode(const uint8_t *data, size_t size, AirModule &out, std::string &err);
 
+// Part of parse_air_bitcode: a texture, sampler or thread-space pointer that is loaded as an i64 and becomes a pointer again (inttoptr)
+// is loaded as that pointer instead.
+void load_handles_as_pointers(AirModule &mod);
+
 // Extracts !air.vertex / !air.fragment / !air.kernel / !air.function_constants /
 // air.static_init global->FC mappings into mod.entries / mod.func_constants.
 bool parse_air_metadata(AirModule &mod, std::string &err);

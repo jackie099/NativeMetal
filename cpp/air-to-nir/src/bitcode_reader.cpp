@@ -2148,6 +2148,7 @@ uint32_t AirModule::struct_field_offset(uint32_t struct_tid, uint32_t field_idx)
 
 // The optimiser copies a texture, sampler or pointer that lies in a struct of thread memory as an i64, and makes a pointer of it again
 // (inttoptr) where it is used, maybe in another block. A number does not say which binding it is: load it as the pointer that it is.
+namespace {
 class HandleLoads {
   public:
     HandleLoads(const AirModule &m, AirFunction &f) : m_(m), f_(f) {}
@@ -2262,6 +2263,11 @@ class HandleLoads {
     std::map<std::pair<uint32_t, uint32_t>, uint32_t> made_; // (number, pointer type) -> pointer
     std::vector<Added> added_;
 };
+} // namespace
+
+void load_handles_as_pointers(AirModule &mod) {
+    for (AirFunction &f : mod.functions) HandleLoads(mod, f).run();
+}
 
 bool parse_air_bitcode(const uint8_t *data, size_t size, AirModule &out, std::string &err) {
     out = AirModule{};
@@ -2272,7 +2278,7 @@ bool parse_air_bitcode(const uint8_t *data, size_t size, AirModule &out, std::st
     }
     BitcodeParser parser(bc_ptr, bc_size, out);
     if (!parser.run(err)) return false;
-    for (AirFunction &f : out.functions) HandleLoads(out, f).run();
+    load_handles_as_pointers(out);
     out.precompute_type_layouts();
     return true;
 }

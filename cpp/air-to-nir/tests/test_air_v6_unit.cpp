@@ -3605,6 +3605,109 @@ bool test_resource_array_args_and_texture_provenance(struct ir3_compiler *ir3) {
     return true;
 }
 
+// 1. A texture handle that crosses blocks as an i64 (a load merged with a ptrtoint) keeps its binding.
+// 2. A dynamic index into an array of 2D textures next to a cube texture: only the 2D ones are candidates.
+bool test_handles_in_structs(struct ir3_compiler *ir3) {
+    for (const bool dynamic : {false, true}) {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t ti64 = mb.t_int(64);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tf2 = mb.t_vec(tf32, 2);
+        const uint32_t tf4 = mb.t_vec(tf32, 4);
+        const uint32_t tp_tex = mb.t_ptr(mb.t_opaque("struct._texture_2d_t"), 1);
+        const uint32_t tp_cube = mb.t_ptr(mb.t_opaque("struct._texture_cube_t"), 1);
+        const uint32_t tp_smp = mb.t_ptr(mb.t_opaque("struct._sampler_t"), 2);
+        const uint32_t t_arr = mb.t_arr(tp_tex, 2);
+        const uint32_t t_group = mb.t_struct({tp_cube, t_arr}, "Group");
+        const uint32_t tp_group = mb.t_ptr(t_group, 0);
+        const uint32_t tpp_tex = mb.t_ptr(tp_tex, 0);
+        const uint32_t tpp_cube = mb.t_ptr(tp_cube, 0);
+        const uint32_t tp_i64 = mb.t_ptr(ti64, 0);
+        const uint32_t sam_t = mb.t_fn(tf4, {tp_tex, tp_smp, tf2, tf2, tf2});
+        const uint32_t fn_sam = mb.add_func("air.sample_texture_2d_grad.v4f32", sam_t, true);
+        const uint32_t main_t = mb.t_fn(tf4, {tp_cube, tp_tex, tp_tex, tp_smp, tf2, ti32});
+        const uint32_t fidx = mb.add_func("fragment_main_handles", main_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+
+        mb.begin_func_body(fidx, 4);
+        const std::vector<uint32_t> args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst al{}; al.kind = InstKind::Alloca; al.type_id = tp_group; al.aux_type_id = t_group; al.operands = {c1};
+        const uint32_t group = mb.emit(fidx, 0, al);
+        auto field = [&](uint32_t bb, uint32_t type, std::vector<uint32_t> path) {
+            AirInst g{}; g.kind = InstKind::Gep; g.type_id = type; g.aux_type_id = t_group; g.operands = {group, c0};
+            g.operands.insert(g.operands.end(), path.begin(), path.end());
+            return mb.emit(fidx, bb, g);
+        };
+        auto store = [&](uint32_t to, uint32_t value) {
+            AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {to, value};
+            mb.emit(fidx, 0, st, false);
+        };
+        store(field(0, tpp_cube, {c0}), args[0]);
+        store(field(0, tpp_tex, {c1, c0}), args[1]);
+        store(field(0, tpp_tex, {c1, c1}), args[2]);
+        AirInst cmp{}; cmp.kind = InstKind::Cmp; cmp.type_id = ti1; cmp.opcode = 32; cmp.operands = {args[5], c0};
+        const uint32_t cond = mb.emit(fidx, 0, cmp);
+        AirInst br{}; br.kind = InstKind::Br; br.br_is_cond = true; br.br_cond_val = cond; br.br_true_bb = 1; br.br_false_bb = 2;
+        mb.emit(fidx, 0, br, false);
+
+        AirInst bc{}; bc.kind = InstKind::Cast; bc.type_id = tp_i64; bc.opcode = 11; bc.operands = {field(1, tpp_tex, {c1, c1})};
+        AirInst ldn{}; ldn.kind = InstKind::Load; ldn.type_id = ti64; ldn.operands = {mb.emit(fidx, 1, bc)}; ldn.alignment = 8;
+        const uint32_t loaded = mb.emit(fidx, 1, ldn);
+        AirInst pti{}; pti.kind = InstKind::Cast; pti.type_id = ti64; pti.opcode = 9; pti.operands = {args[1]};
+        const uint32_t number = mb.emit(fidx, 2, pti);
+        AirInst go{}; go.kind = InstKind::Br; go.br_true_bb = 3;
+        mb.emit(fidx, 1, go, false);
+        mb.emit(fidx, 2, go, false);
+
+        AirInst phi{}; phi.kind = InstKind::Phi; phi.type_id = ti64; phi.phi = {{loaded, 1}, {number, 2}};
+        const uint32_t merged = mb.emit(fidx, 3, phi);
+        uint32_t tex = 0;
+        if (dynamic) {
+            AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = tp_tex; ld.operands = {field(3, tpp_tex, {c1, args[5]})}; ld.alignment = 8;
+            tex = mb.emit(fidx, 3, ld);
+        } else {
+            AirInst itp{}; itp.kind = InstKind::Cast; itp.type_id = tp_tex; itp.opcode = 10; itp.operands = {merged};
+            tex = mb.emit(fidx, 3, itp);
+        }
+        AirInst sam{}; sam.kind = InstKind::Call; sam.type_id = tf4; sam.callee_val_id = mb.mod.functions[fn_sam].value_id;
+        sam.operands = {tex, args[3], args[4], args[4], args[4]};
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tf4; ret.operands = {mb.emit(fidx, 3, sam)};
+        mb.emit(fidx, 3, ret, false);
+        load_handles_as_pointers(mb.mod);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "fragment_main_handles";
+        for (uint32_t i = 0; i < 3u; ++i) {
+            AirArgMeta t{}; t.arg_index = i; t.kind = AirArgKind::Texture; t.location_index = i; t.has_location_index = true; t.tex_dim = i ? 2u : 4u;
+            ep.inputs.push_back(t);
+        }
+        AirArgMeta s0{}; s0.arg_index = 3; s0.kind = AirArgKind::Sampler; s0.location_index = 0; s0.has_location_index = true;
+        AirArgMeta uv{}; uv.arg_index = 4; uv.kind = AirArgKind::FragmentInput; uv.stage_io_tag = "user(uv)";
+        AirArgMeta n{}; n.arg_index = 5; n.kind = AirArgKind::FragmentInput; n.stage_io_tag = "user(n)"; n.interp = AirInterpMode::Flat;
+        ep.inputs.insert(ep.inputs.end(), {s0, uv, n});
+        AirOutputMeta o0{}; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0;
+        ep.outputs = {o0};
+
+        LoweringOptions opts;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        // base2 is the table of the argument buffers: nothing here comes from one
+        if (res.status != NM_AIR_OK || res.disasm_text.find("sam") == std::string::npos || res.disasm_text.find("base2") != std::string::npos) {
+            std::fprintf(stderr, "[FAIL] handles in structs, %s: st=%d err=%s\n%s\n", dynamic ? "dynamic index next to a cube" : "i64 across blocks",
+                         res.status, res.error_detail.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+    }
+    std::printf("[PASS] texture handles in structs: as i64 across blocks, dynamic index next to a cube texture\n");
+    return true;
+}
+
 // An LLVM opaque pointer (TYPE_OPAQUE_POINTER) has no element type; the reader leaves elem_type = 0.
 // When type 0 is itself such a pointer, a texture argument typed as that pointer must bind as a plain
 // texture instead of being taken for a pointer to a resource array (which recursed without bound).
@@ -8773,6 +8876,7 @@ int main() {
     if (!test_sccp_fc_pruning_cyclic_cfg(ir3)) ++failures;
     if (!test_fc_harvest_log()) ++failures;
     if (!test_resource_array_args_and_texture_provenance(ir3)) ++failures;
+    if (!test_handles_in_structs(ir3)) ++failures;
     if (!test_opaque_pointer_texture_arg(ir3)) ++failures;
     if (!test_readonly_ssbo_can_reorder(ir3)) ++failures;
     if (!test_inspect_reflection_struct_array_and_unused()) ++failures;
