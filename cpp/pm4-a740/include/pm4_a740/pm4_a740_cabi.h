@@ -206,15 +206,6 @@ NmEmitStatus nm_pm4_a740_write_rd(const NmPm4SegmentedResult *result, uint64_t b
 /* Pre-compile the immutable subset of a render pipeline's A740 register state into raw PM4
  * dwords for upload into a persistent state segment bound via `CP_SET_DRAW_STATE` (group_id=0).
  * Returns NM_EMIT_ERR_OUT_OF_CAPACITY if out_capacity_words is smaller than required. */
-NmEmitStatus nm_pm4_a740_compile_pso_draw_state_for_chip(
-    uint32_t chip_id,
-    const NmRenderPipelinePayload *pl,
-    const NmRenderPipelineMrtExtPayload *mrt_ext,
-    const NmRenderPipelineLinkageExtPayload *link_ext,
-    const NmRenderPipelineExt2Payload *ext2,
-    uint32_t *out_words,
-    uint32_t out_capacity_words,
-    uint32_t *out_word_count);
 NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
     const NmRenderPipelinePayload *pl,
     const NmRenderPipelineMrtExtPayload *mrt_ext,
