@@ -8981,6 +8981,27 @@ private:
             out.ssa = nir_flrp(&b_, a0(), a1(), a2());
             return true;
         }
+        // half in 32 bits, where 16 are not enough
+        auto wide = [&](nir_def *v) { return v->bit_size == 16u ? nir_f2f32(&b_, v) : v; };
+        auto narrow = [&](nir_def *v, uint32_t bits) { return bits == 16u && v->bit_size == 32u ? to_half(v) : v; };
+        // length(), distance() and normalize() of half vectors arrive as the root of a dot product. The chip drops squares below 6e-5, and those of
+        // 256 and more overflow: take both steps in 32 bits.
+        auto root_operand = [&](nir_def *v) {
+            nir_instr *from = nir_def_instr(v);
+            if (v->bit_size != 16u || from->type != nir_instr_type_alu) return v;
+            nir_alu_instr *dot = nir_instr_as_alu(from);
+            if (dot->op != nir_op_fdot2 && dot->op != nir_op_fdot3 && dot->op != nir_op_fdot4) return v;
+            return nir_fdot(&b_, nir_f2f32(&b_, nir_ssa_for_alu_src(&b_, dot, 0)), nir_f2f32(&b_, nir_ssa_for_alu_src(&b_, dot, 1)));
+        };
+        // c[0] + s * (c[1] + s * (c[2] + ...))
+        auto polynomial = [&](nir_def *v, std::initializer_list<double> c) {
+            nir_def *r = nullptr;
+            for (auto k = std::rbegin(c); k != std::rend(c); ++k) {
+                nir_def *imm = nir_imm_floatN_t(&b_, *k, v->bit_size);
+                r = r ? nir_fmad(&b_, r, v, imm) : imm;
+            }
+            return r;
+        };
         if (starts_with(op, "air.dot.") && a0() && a1()) {
             out.ssa = nir_fdot(&b_, a0(), a1());
             return true;
@@ -9015,11 +9036,11 @@ private:
             return true;
         }
         if ((starts_with(op, "air.sqrt.") || starts_with(op, "llvm.sqrt.")) && a0()) {
-            out.ssa = nir_fsqrt(&b_, a0());
+            out.ssa = narrow(nir_fsqrt(&b_, root_operand(a0())), a0()->bit_size);
             return true;
         }
         if (starts_with(op, "air.rsqrt.") && a0()) {
-            out.ssa = nir_frsq(&b_, a0());
+            out.ssa = narrow(nir_frsq(&b_, root_operand(a0())), a0()->bit_size);
             return true;
         }
         if (starts_with(op, "air.rcp.") && a0()) {
@@ -9260,7 +9281,7 @@ private:
             return true;
         }
         if (starts_with(op, "air.fmod.") && a0() && a1()) {
-            out.ssa = nir_frem(&b_, a0(), a1());
+            out.ssa = narrow(nir_frem(&b_, wide(a0()), wide(a1())), a0()->bit_size);
             return true;
         }
         if (starts_with(op, "air.step.") && a0() && a1()) {
@@ -9519,25 +9540,32 @@ private:
         }
         // Hyperbolic math: air.tanh.* / air.sinh.* / air.cosh.* (covers air.fast_* variants)
         if (starts_with(op, "air.tanh.") && a0()) {
-            nir_def *x = a0();
-            const uint32_t bs = x->bit_size;
-            nir_def *ax = nir_fabs(&b_, x);
-            // Overflow-free identity for both FP16 and FP32: tanh(x) = sign(x) * (1 - exp(-2|x|)) / (1 + exp(-2|x|))
-            nir_def *e = nir_fexp2(&b_, nir_fmul(&b_, ax, nir_imm_floatN_t(&b_, -2.8853900817779268, bs)));
-            nir_def *one = nir_imm_floatN_t(&b_, 1.0, bs);
+            nir_def *x = wide(a0());
+            nir_def *ax = nir_fabs(&b_, x), *x2 = nir_fmul(&b_, x, x);
+            // Overflow-free identity: tanh(x) = sign(x) * (1 - exp(-2|x|)) / (1 + exp(-2|x|)); near 0 it cancels, there a fit to 1 ulp
+            nir_def *e = nir_fexp2(&b_, nir_fmul_imm(&b_, ax, -2.8853900817779268));
+            nir_def *one = nir_imm_float(&b_, 1.0f);
             nir_def *r = nir_fdiv(&b_, nir_fsub(&b_, one, e), nir_fadd(&b_, one, e));
-            out.ssa = nir_bcsel(&b_, nir_flt(&b_, x, nir_imm_floatN_t(&b_, 0.0, bs)), nir_fneg(&b_, r), r);
+            r = nir_bcsel(&b_, nir_flt_imm(&b_, x, 0.0), nir_fneg(&b_, r), r);
+            nir_def *p = polynomial(x2, {-0.333332837, 0.133316889, -0.0537687056, 0.0207536295, -0.00585216843});
+            out.ssa = narrow(nir_bcsel(&b_, nir_flt_imm(&b_, ax, 0.6), nir_fadd(&b_, x, nir_fmul(&b_, x, nir_fmul(&b_, x2, p))), r), a0()->bit_size);
             return true;
         }
         if ((starts_with(op, "air.sinh.") || starts_with(op, "air.cosh.")) && a0()) {
-            nir_def *x = a0();
-            const uint32_t bs = x->bit_size;
-            nir_def *kx = nir_fmul(&b_, x, nir_imm_floatN_t(&b_, 1.4426950408889634, bs));
-            nir_def *m1 = nir_imm_floatN_t(&b_, -1.0, bs);
+            nir_def *x = wide(a0());
+            nir_def *kx = nir_fmul_imm(&b_, x, 1.4426950408889634);
             // 0.5 * exp(x) = exp2(log2(e)*x - 1) avoids premature overflow by 1 extra exponent bit
-            nir_def *ep = nir_fexp2(&b_, nir_fadd(&b_, kx, m1));
-            nir_def *em = nir_fexp2(&b_, nir_fadd(&b_, nir_fneg(&b_, kx), m1));
-            out.ssa = starts_with(op, "air.sinh.") ? nir_fsub(&b_, ep, em) : nir_fadd(&b_, ep, em);
+            nir_def *ep = nir_fexp2(&b_, nir_fadd_imm(&b_, kx, -1.0));
+            nir_def *em = nir_fexp2(&b_, nir_fadd_imm(&b_, nir_fneg(&b_, kx), -1.0));
+            nir_def *r = nullptr;
+            if (starts_with(op, "air.sinh.")) { // near 0 the difference cancels: the series
+                nir_def *x2 = nir_fmul(&b_, x, x);
+                nir_def *p = polynomial(x2, {1.0 / 6, 1.0 / 120, 1.0 / 5040, 1.0 / 362880});
+                r = nir_bcsel(&b_, nir_flt_imm(&b_, nir_fabs(&b_, x), 1.0), nir_fadd(&b_, x, nir_fmul(&b_, x, nir_fmul(&b_, x2, p))), nir_fsub(&b_, ep, em));
+            } else {
+                r = nir_fadd(&b_, ep, em);
+            }
+            out.ssa = narrow(r, a0()->bit_size);
             return true;
         }
         // Inverse hyperbolics, in 32 bit also for half (x * x overflows there from 256 on). Factor 0.693 = ln 2.
@@ -9592,13 +9620,9 @@ private:
             nir_def *gt1 = nir_flt(&b_, nir_imm_floatN_t(&b_, 1.0, bs), ax);
             nir_def *t = nir_bcsel(&b_, gt1, nir_frcp(&b_, ax), ax);
             nir_def *t2 = nir_fmul(&b_, t, t);
-            // Abramowitz-Stegun minimax polynomial for atan(t) on [0, 1]
-            nir_def *p = nir_fmad(&b_, t2, nir_imm_floatN_t(&b_, -0.013480470, bs), nir_imm_floatN_t(&b_, 0.057477314, bs));
-            p = nir_fmad(&b_, p, t2, nir_imm_floatN_t(&b_, -0.121239071, bs));
-            p = nir_fmad(&b_, p, t2, nir_imm_floatN_t(&b_, 0.195635925, bs));
-            p = nir_fmad(&b_, p, t2, nir_imm_floatN_t(&b_, -0.332994597, bs));
-            p = nir_fmad(&b_, p, t2, nir_imm_floatN_t(&b_, 0.999995630, bs));
-            nir_def *r = nir_fmul(&b_, t, p);
+            // minimax fit on [0, 1], 1.6 ulp
+            nir_def *p = polynomial(t2, {-0.333330721, 0.199926198, -0.142036438, 0.106409334, -0.0750429407, 0.0426915102, -0.0160686225, 0.00284988829});
+            nir_def *r = nir_fadd(&b_, t, nir_fmul(&b_, t, nir_fmul(&b_, t2, p)));
             r = nir_bcsel(&b_, gt1, nir_fsub(&b_, nir_imm_floatN_t(&b_, 1.5707963267948966, bs), r), r);
             return nir_bcsel(&b_, nir_flt(&b_, x, nir_imm_floatN_t(&b_, 0.0, bs)), nir_fneg(&b_, r), r);
         };
@@ -9626,20 +9650,23 @@ private:
             out.ssa = nir_bcsel(&b_, nir_flt(&b_, y, zero), nir_fneg(&b_, r), r);
             return true;
         }
-        if (starts_with(op, "air.asin.") && a0()) {
-            nir_def *x = a0();
-            const uint32_t bs = x->bit_size;
-            nir_def *denom = nir_fsqrt(&b_, nir_fmax(&b_, nir_fsub(&b_, nir_imm_floatN_t(&b_, 1.0, bs), nir_fmul(&b_, x, x)),
-                                                     nir_imm_floatN_t(&b_, 1e-20, bs)));
-            out.ssa = build_atan(nir_fdiv(&b_, x, denom));
-            return true;
-        }
-        if (starts_with(op, "air.acos.") && a0()) {
-            nir_def *x = a0();
-            const uint32_t bs = x->bit_size;
-            nir_def *denom = nir_fsqrt(&b_, nir_fmax(&b_, nir_fsub(&b_, nir_imm_floatN_t(&b_, 1.0, bs), nir_fmul(&b_, x, x)),
-                                                     nir_imm_floatN_t(&b_, 1e-20, bs)));
-            out.ssa = nir_fsub(&b_, nir_imm_floatN_t(&b_, 1.5707963267948966, bs), build_atan(nir_fdiv(&b_, x, denom)));
+        if ((starts_with(op, "air.asin.") || starts_with(op, "air.acos.")) && a0()) {
+            // asin(t) up to 0.5 is a minimax fit, 0.8 ulp; above, asin(x) = pi/2 - 2 asin(sqrt((1 - x) / 2)). Beyond 1 the root is not a number.
+            nir_def *x = wide(a0());
+            nir_def *ax = nir_fabs(&b_, x), *big = nir_flt(&b_, nir_imm_float(&b_, 0.5f), ax);
+            nir_def *t2 = nir_bcsel(&b_, big, nir_fmul_imm(&b_, nir_fsub(&b_, nir_imm_float(&b_, 1.0f), ax), 0.5), nir_fmul(&b_, x, x));
+            nir_def *t = nir_bcsel(&b_, big, nir_fsqrt(&b_, t2), ax);
+            nir_def *p = polynomial(t2, {0.166667908, 0.0749443471, 0.0455501862, 0.0238581691, 0.042635642});
+            nir_def *r = nir_fadd(&b_, t, nir_fmul(&b_, t, nir_fmul(&b_, t2, p)));
+            nir_def *neg = nir_flt_imm(&b_, x, 0.0), *half_pi = nir_imm_float(&b_, 1.5707963267948966f), *twice = nir_fadd(&b_, r, r);
+            if (starts_with(op, "air.asin.")) {
+                r = nir_bcsel(&b_, big, nir_fsub(&b_, half_pi, twice), r);
+                r = nir_bcsel(&b_, neg, nir_fneg(&b_, r), r);
+            } else {
+                nir_def *above = nir_bcsel(&b_, neg, nir_fsub(&b_, nir_imm_float(&b_, 3.1415926535897932f), twice), twice);
+                r = nir_bcsel(&b_, big, above, nir_fsub(&b_, half_pi, nir_bcsel(&b_, neg, nir_fneg(&b_, r), r)));
+            }
+            out.ssa = narrow(r, a0()->bit_size);
             return true;
         }
         // Complete WebGL / WebGPU (ANGLE-Metal & Dawn-Metal) SIMD / Subgroup & Quad operations:

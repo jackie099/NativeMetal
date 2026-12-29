@@ -8045,12 +8045,18 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                     } else {
                                         slot.valid = 0u;
                                     }
+                                } else { // a slot of another size or format would miss what this pass writes
+                                    invalidate_lrz_va(sys_ds_key);
                                 }
                             } else {
-                                invalidate_lrz_va(ds.va);
+                                invalidate_lrz_va(sys_ds_key);
                             }
                         } else if (rp.has_depth_stencil) {
-                            invalidate_lrz_va(rp.depth_stencil.va);
+                            invalidate_lrz_va(ds_lrz_key(rp.depth_stencil));
+                        }
+                        if (rp.has_depth_stencil && rp.reserved > 1u) { // the pass writes several slices, each may have its slot
+                            invalidate_lrz_dst_va(cmd, ds_lrz_key(rp.depth_stencil),
+                                                  std::max<uint64_t>(rp.depth_stencil.size_bytes, uint64_t(rp.reserved) * rp.depth_stencil.array_pitch_bytes));
                         }
                     } else if (lrz_pass_env_ok &&
                                limits.lrz_scratch_va != 0ULL &&

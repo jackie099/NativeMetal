@@ -39286,6 +39286,13 @@ static BOOL nm_v2_draw_mipmaps(NMV2CommandBuffer *cb, NMV2Texture *tex, NSUInteg
             }
         }
     }
+    // A barrier waits for every thread of the group. When they do not fit on the chip at once (deeply nested branches need a large stack per wave),
+    // it would wait forever and hang the GPU for everybody: drop the dispatch, which is what a Mac does above maxTotalThreadsPerThreadgroup.
+    if (activePipe->_hasBarrier && activePipe->_maxWaves > 0u && dispTpgTotal > [activePipe maxTotalThreadsPerThreadgroup]) {
+        nm_v2_oslog_err("%s: groups of %llu threads, at most %lu fit; dispatch dropped", [[activePipe->_function name] UTF8String] ?: "?",
+                        (unsigned long long)dispTpgTotal, (unsigned long)[activePipe maxTotalThreadsPerThreadgroup]);
+        return;
+    }
     if (activePipe != _pipeline) {
         _pipeline = activePipe;
         nm_v2_cb_retain_fast(_cmdBuf, activePipe);
