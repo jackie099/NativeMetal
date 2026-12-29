@@ -19343,6 +19343,20 @@ int main(int argc, char **argv) {
             assert(nm::pso_cache::patch_sds_template(tmpl, n1, rel, true, q2.vs_va, ext2.vs_pvtmem_va, q2.fs_va, ext2.fs_pvtmem_va, patched));
             assert(std::memcmp(patched, w2, n2 * sizeof(uint32_t)) == 0);
         }
+        // An odd number of varying vec4 slots is padded by one, but not on the A750 (Mesa QCTDD08049535).
+        for (const uint32_t chip : {NM_ADRENO725_CHIP_ID, NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}) {
+            for (const uint32_t vars : {0u, 1u, 4u, 5u, 8u, 9u, 12u, 16u}) {
+                NmRenderPipelinePayload q = p1;
+                q.num_nonpos_var = vars;
+                std::vector<uint32_t> words(512);
+                uint32_t n = 0u, value = 0u;
+                assert(nm_pm4_a740_compile_pso_draw_state_for_chip(chip, &q, &mrt, &lk, &ext1, words.data(), 512u, &n) == NM_EMIT_OK);
+                words.resize(n);
+                assert(::last_reg_value(words, REG_A6XX_VPC_PS_CNTL, &value));
+                const uint32_t slots = (vars + 3u) / 4u;
+                assert((value & 0xffu) == vars + (chip != NM_ADRENO750_CHIP_ID && (slots & 1u) ? 4u : 0u));
+            }
+        }
         std::printf("PASS: Persistent PSO disk cache PM4 SDS bit-for-bit relocation parity (sharded .nmpso + flat Seatbelt functions<u64>.data)\n");
     }
     std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/BoRefIndex/PacketCapacity/BC1toBC7-BlockDescLayoutBlit/FsPrefetchAfterPipeBind/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
