@@ -755,7 +755,7 @@ enum a6xx_format map_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
             ifmt_out = R2D_FLOAT16;
             return FMT6_11_11_10_FLOAT;
         case NM_FMT_RGB9E5_FLOAT:
-            ifmt_out = R2D_FLOAT32;
+            ifmt_out = R2D_FLOAT16; // tu_clear_blit.cc format_to_ifmt
             return FMT6_9_9_9_E5_FLOAT;
         case NM_FMT_RG32_UINT:
             ifmt_out = R2D_INT32;
@@ -799,6 +799,9 @@ uint16_t bc_raw_copy_alias_format(uint16_t fmt, uint32_t &bw_out, uint32_t &bh_o
     bw_out = 1u;
     bh_out = 1u;
     switch (fmt) {
+        case NM_FMT_RGB9E5_FLOAT:
+            // Turnip's copy_format() too: the 2D engine hangs when it writes FMT6_9_9_9_E5_FLOAT to linear memory (Adreno 730).
+            return NM_FMT_R32_UINT;
         case NM_FMT_BC1_RGBA:
         case NM_FMT_BC1_RGBA_SRGB:
         case NM_FMT_BC4_R_UNORM:
@@ -972,6 +975,7 @@ enum a6xx_sp_a2d_output_ifmt_type map_a2d_output_ifmt_type(uint16_t fmt) {
         case NM_FMT_R32_UINT:
         case NM_FMT_RG16_UINT:
         case NM_FMT_RGBA8_UINT:
+        case NM_FMT_RGB10A2_UINT:
         case NM_FMT_RG32_UINT:
         case NM_FMT_RGBA16_UINT:
         case NM_FMT_RGBA32_UINT:
@@ -998,13 +1002,16 @@ bool map_a2d_is_half_precision(uint16_t fmt) {
            fmt == NM_FMT_RGBA16_FLOAT || fmt == NM_FMT_RG11B10_FLOAT;
 }
 
-// Mesa 85fda3b36405 tu_clear_blit.cc:2289-2294 (#240.4): raw A2D copies must reinterpret SNORM8
-// as UNORM8 so hardware does not clamp 0x80 (-128) -> 0x81 (-127).
+// Mesa 85fda3b36405 tu_clear_blit.cc:2289-2294 (#240.4): raw A2D copies must reinterpret SNORM
+// as UNORM so hardware does not clamp 0x80 (-128) -> 0x81 (-127), and 0x8000 -> 0x8001 likewise.
 enum a6xx_format map_a2d_raw_copy_fmt(enum a6xx_format hw_fmt) {
     switch (hw_fmt) {
         case FMT6_8_SNORM:         return FMT6_8_UNORM;
         case FMT6_8_8_SNORM:       return FMT6_8_8_UNORM;
         case FMT6_8_8_8_8_SNORM:   return FMT6_8_8_8_8_UNORM;
+        case FMT6_16_SNORM:        return FMT6_16_UNORM;
+        case FMT6_16_16_SNORM:     return FMT6_16_16_UNORM;
+        case FMT6_16_16_16_16_SNORM: return FMT6_16_16_16_16_UNORM;
         default:                   return hw_fmt;
     }
 }

@@ -4015,6 +4015,73 @@ void test_ycbcr422_blit_copies_are_raw_16bit() {
     printf("PASS: GBGR422/BGRG422 buffer<->texture and texture copies emit as raw 16-bit A2D/M2M copies\n");
 }
 
+// Copies must not change a bit. RGB9E5: a 2D blit into FMT6_9_9_9_E5_FLOAT in linear memory hangs an Adreno 730; Turnip copies E5B9G9R9 as
+// R32_UINT (tu_clear_blit.cc copy_format). RGB10A2Uint: an integer source for the SP. SNORM16: as UNORM16, or 0x8000 comes out as 0x8001.
+void test_copies_keep_every_bit() {
+    struct { uint16_t format; uint32_t bpp; uint32_t copied_as, ifmt, sp_ifmt; } cases[] = {
+        {NM_FMT_RGB9E5_FLOAT, 4, FMT6_32_UINT, R2D_INT32, OUTPUT_IFMT_2D_UINT},
+        {NM_FMT_RGB10A2_UINT, 4, FMT6_10_10_10_2_UINT, R2D_INT16, OUTPUT_IFMT_2D_UINT},
+        {NM_FMT_R16_SNORM, 2, FMT6_16_UNORM, R2D_FLOAT32, OUTPUT_IFMT_2D_FLOAT},
+        {NM_FMT_RG16_SNORM, 4, FMT6_16_16_UNORM, R2D_FLOAT32, OUTPUT_IFMT_2D_FLOAT},
+        {NM_FMT_RGBA16_SNORM, 8, FMT6_16_16_16_16_UNORM, R2D_FLOAT32, OUTPUT_IFMT_2D_FLOAT},
+    };
+    const uint64_t as_gen = 1;
+    const uint64_t buf_va = NM_ADRENO740_VA_START + 0x100000ULL, tex_va = NM_ADRENO740_VA_START + 0x200000ULL, tex2_va = NM_ADRENO740_VA_START + 0x300000ULL;
+    const auto field = [](const std::vector<uint32_t> &w, uint32_t reg, uint32_t mask, uint32_t shift) {
+        uint32_t v = 0;
+        assert(::last_reg_value(w, reg, &v));
+        return (v & mask) >> shift;
+    };
+    for (const auto &k : cases) {
+        const uint32_t row = 512, wide = row / k.bpp;
+        const std::vector<NmResourceDescriptor> ress = {
+            make_res(1, NM_RES_BUFFER, buf_va, 0x10000, as_gen),
+            make_res(2, NM_RES_TEXTURE_2D, tex_va, 0x10000, as_gen, k.format, wide, 64, row),
+            make_res(3, NM_RES_TEXTURE_2D, tex2_va, 0x10000, as_gen, k.format, wide, 64, row),
+        };
+        NmBufferTextureCopyPayload p{};
+        p.buf_va = buf_va;
+        p.tex_va = tex_va;
+        p.tex_size_bytes = 0x10000;
+        p.buf_bytes_per_row = p.tex_bytes_per_row = row;
+        p.tex_width = p.copy_width = wide;
+        p.tex_height = 64;
+        p.copy_height = 16;
+        p.pixel_format = k.format;
+        p.tex_layout = NM_LAYOUT_TILED_6_3;
+        std::vector<uint8_t> payload(sizeof p);
+        std::memcpy(payload.data(), &p, sizeof p);
+        for (const uint16_t op : {static_cast<uint16_t>(NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE), static_cast<uint16_t>(NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER),
+                                  static_cast<uint16_t>(NM_CMD_BLIT_COPY_TEXTURE)}) {
+            NmCommandRecord c{};
+            c.opcode = op;
+            c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            if (op == NM_CMD_BLIT_COPY_TEXTURE) {
+                c.inline_args[0] = tex_va;
+                c.inline_args[1] = tex2_va;
+                c.inline_args[2] = wide | (64ULL << 32u);
+                c.inline_args[3] = row | (static_cast<uint64_t>(row) << 32u);
+                c.inline_args[4] = static_cast<uint64_t>(k.format) | (static_cast<uint64_t>(k.format) << 16u) |
+                                   (static_cast<uint64_t>(NM_LAYOUT_TILED_6_3) << 32u) | (static_cast<uint64_t>(NM_LAYOUT_LINEAR) << 48u);
+            } else {
+                c.payload_bytes = sizeof p;
+            }
+            auto batch = build_batch(as_gen, {c}, ress, {}, {}, payload);
+            NmPm4SegmentedResult res{};
+            const NmEmitStatus st = nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, nullptr, &res);
+            if (st != NM_EMIT_OK) printf("format %u op %u: status %d\n", k.format, op, st);
+            assert(st == NM_EMIT_OK);
+            const std::vector<uint32_t> w(res.words, res.words + res.word_count);
+            nm_pm4_a740_result_free(&res);
+            assert(field(w, REG_A6XX_RB_A2D_DEST_BUFFER_INFO, A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT__MASK, A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT__SHIFT) == k.copied_as);
+            assert(field(w, REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO, A6XX_TPL1_A2D_SRC_TEXTURE_INFO_COLOR_FORMAT__MASK, A6XX_TPL1_A2D_SRC_TEXTURE_INFO_COLOR_FORMAT__SHIFT) == k.copied_as);
+            assert(field(w, REG_A6XX_RB_A2D_BLT_CNTL, A6XX_RB_A2D_BLT_CNTL_IFMT__MASK, A6XX_RB_A2D_BLT_CNTL_IFMT__SHIFT) == k.ifmt);
+            assert(field(w, REG_A7XX_SP_A2D_OUTPUT_INFO, A6XX_SP_A2D_OUTPUT_INFO_IFMT_TYPE__MASK, A6XX_SP_A2D_OUTPUT_INFO_IFMT_TYPE__SHIFT) == k.sp_ifmt);
+        }
+    }
+    printf("PASS: copies of RGB9E5, RGB10A2Uint and 16-bit SNORM keep every bit\n");
+}
+
 void test_240_silicon_audit_regressions() {
     const uint64_t as_gen = 99;
 
@@ -16314,6 +16381,7 @@ int main(int argc, char **argv) {
     test_phase3_layer8a_desktop_formats_and_237_regressions(rd_layer8a);
     test_240_silicon_audit_regressions();
     test_ycbcr422_blit_copies_are_raw_16bit();
+    test_copies_keep_every_bit();
     test_phase5a_gmem_pass_fusion_and_negatives(rd_fusion);
     test_p0_1_full_linkage_and_fs_sysvals(rd_p01);
     test_stage_b_run3_blend_and_vertex_formats();
