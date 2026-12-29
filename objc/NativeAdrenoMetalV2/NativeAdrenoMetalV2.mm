@@ -22506,6 +22506,16 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(NMV2CommandBuffer *cmdBuf,
         : NM_EMIT_OK;
 }
 
+// A pipeline takes only functions of its own stage. A fragment function run as a compute kernel reads interpolants that do not exist there: the
+// chip stops, and on SM8475 the whole phone with it.
+static BOOL nm_v2_check_stage(NMV2Function *fn, MTLFunctionType wanted, const char *stage, NSError **error) {
+    const MTLFunctionType type = fn->_functionType;
+    if (type == wanted || type < MTLFunctionTypeVertex || type > MTLFunctionTypeKernel) return YES;
+    nm_v2_diag_logf("pipeline -> nil (%s function %s has type %lu)", stage, fn->_name.UTF8String ?: "", (unsigned long)type);
+    if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, [NSString stringWithFormat:@"%@ is not a %s function", fn->_name, stage]);
+    return NO;
+}
+
 // Collect resolved NMV2Function linked entries + SHA-256 hashes + missing count (Contract 7).
 // Walks functions, binaryFunctions, privateFunctions, then groups in sorted key order (NSDictionary
 // order is arbitrary), then every function of each preloaded library (NMV2DynamicLibrary or
@@ -52541,6 +52551,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         (localSizeOverride != nullptr) &&
         (localSizeOverride[0] != 0u || localSizeOverride[1] != 0u || localSizeOverride[2] != 0u);
     NMV2Function *fn = (NMV2Function *)computeFunction;
+    if (!nm_v2_check_stage(fn, MTLFunctionTypeKernel, "compute", error)) return nil;
     std::vector<uint8_t> linkedHashes;
     uint32_t missingLinked = 0;
     NSArray<NMV2Function *> *resolvedLinked = nm_v2_collect_linked_functions(
@@ -52988,6 +52999,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     }
 
     NMV2Function *vsFn = (NMV2Function *)descriptor.vertexFunction;
+    if (!nm_v2_check_stage(vsFn, MTLFunctionTypeVertex, "vertex", error)) return nil;
     const uint32_t patch = [vsFn patchTag] & 3u; // 1 triangle, 2 quad
 #if NM_V2_HAS_AIR_COMPILER
     if (patch) {
@@ -53016,6 +53028,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         return nil;
     } else {
         fsFn = (NMV2Function *)descriptor.fragmentFunction;
+        if (!nm_v2_check_stage(fsFn, MTLFunctionTypeFragment, "fragment", error)) return nil;
     }
 
     std::vector<uint8_t> linkedHashes;

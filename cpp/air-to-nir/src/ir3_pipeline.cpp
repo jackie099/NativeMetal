@@ -1659,6 +1659,7 @@ void opt_loop_redundant_keyed_cache(nir_shader *nir) {
             case nir_op_u2f32:
                 return true;
             case nir_op_f2f16:
+            case nir_op_f2f16_rtne:
             case nir_op_f2f32:
                 return self(self, alu->src[0].src.ssa, depth + 1);
             case nir_op_fadd:
@@ -10729,8 +10730,20 @@ bool widen_fp16_div_for_ftz(nir_shader *nir) {
                 b.cursor = nir_before_instr(instr);
                 int budget = 32;
 
+                // In exact mode every operand is a half, rounded and with its range (an overflow is an infinity), and the result is not
+                // passed on with more digits. The plain conversion cuts off; a drawn colour can live with that (see to_half()), a kernel not.
+                const bool exact = (alu->fp_math_ctrl & nir_fp_no_transform) != 0u;
+                auto narrow = [&](nir_def *x) {
+                    return exact || nir->info.stage == MESA_SHADER_COMPUTE ? nir_f2f16_rtne(&b, x) : nir_f2f16(&b, x);
+                };
+                auto keep = [&](std::unordered_map<nir_def *, nir_def *> &map, nir_def *v16, nir_def *v32) {
+                    if (exact) return;
+                    map[v16] = v32;
+                    blk_cache[v16] = v32;
+                };
                 auto widen_src = [&](unsigned idx) -> nir_def * {
                     const unsigned sc = nir_ssa_alu_instr_src_components(alu, idx);
+                    if (exact) return nir_f2f32(&b, swiz_def(&b, alu->src[idx].src.ssa, alu->src[idx], sc));
                     nir_def *wd = widen_def(alu->src[idx].src.ssa, 5, budget);
                     return swiz_def(&b, wd, alu->src[idx], sc);
                 };
@@ -10740,10 +10753,9 @@ bool widen_fp16_div_for_ftz(nir_shader *nir) {
                     b.fp_math_ctrl = nir_op_valid_fp_math_ctrl(nir_op_frcp, alu->fp_math_ctrl);
                     nir_def *inv32 = nir_frcp(&b, d32);
                     b.fp_math_ctrl = nir_fp_fast_math;
-                    nir_def *inv16 = nir_f2f16(&b, inv32);
+                    nir_def *inv16 = narrow(inv32);
                     nir_def_replace(&alu->def, inv16);
-                    rcp_f32_map[inv16] = inv32;
-                    blk_cache[inv16] = inv32;
+                    keep(rcp_f32_map, inv16, inv32);
                     impl_progress = true;
                 } else if (alu->op == nir_op_fdiv) {
                     nir_def *s0 = widen_src(0u);
@@ -10751,10 +10763,9 @@ bool widen_fp16_div_for_ftz(nir_shader *nir) {
                     b.fp_math_ctrl = nir_op_valid_fp_math_ctrl(nir_op_fdiv, alu->fp_math_ctrl);
                     nir_def *r32 = nir_fdiv(&b, s0, s1);
                     b.fp_math_ctrl = nir_fp_fast_math;
-                    nir_def *r16 = nir_f2f16(&b, r32);
+                    nir_def *r16 = narrow(r32);
                     nir_def_replace(&alu->def, r16);
-                    narrowed_f32_map[r16] = r32;
-                    blk_cache[r16] = r32;
+                    keep(narrowed_f32_map, r16, r32);
                     impl_progress = true;
                 } else if (alu->op == nir_op_fmul &&
                            (rcp_f32_map.count(alu->src[0].src.ssa) ||
@@ -10764,10 +10775,9 @@ bool widen_fp16_div_for_ftz(nir_shader *nir) {
                     b.fp_math_ctrl = nir_op_valid_fp_math_ctrl(nir_op_fmul, alu->fp_math_ctrl);
                     nir_def *r32 = nir_fmul(&b, s0, s1);
                     b.fp_math_ctrl = nir_fp_fast_math;
-                    nir_def *r16 = nir_f2f16(&b, r32);
+                    nir_def *r16 = narrow(r32);
                     nir_def_replace(&alu->def, r16);
-                    narrowed_f32_map[r16] = r32;
-                    blk_cache[r16] = r32;
+                    keep(narrowed_f32_map, r16, r32);
                     impl_progress = true;
                 } else if (alu->op == nir_op_ffma &&
                            (rcp_f32_map.count(alu->src[0].src.ssa) ||
@@ -10778,10 +10788,9 @@ bool widen_fp16_div_for_ftz(nir_shader *nir) {
                     b.fp_math_ctrl = nir_op_valid_fp_math_ctrl(nir_op_ffma, alu->fp_math_ctrl);
                     nir_def *r32 = nir_ffma(&b, s0, s1, s2);
                     b.fp_math_ctrl = nir_fp_fast_math;
-                    nir_def *r16 = nir_f2f16(&b, r32);
+                    nir_def *r16 = narrow(r32);
                     nir_def_replace(&alu->def, r16);
-                    narrowed_f32_map[r16] = r32;
-                    blk_cache[r16] = r32;
+                    keep(narrowed_f32_map, r16, r32);
                     impl_progress = true;
                 } else if (alu->op == nir_op_fsat &&
                            (narrowed_f32_map.count(alu->src[0].src.ssa) ||
@@ -10794,10 +10803,9 @@ bool widen_fp16_div_for_ftz(nir_shader *nir) {
                     b.fp_math_ctrl = nir_op_valid_fp_math_ctrl(nir_op_fsat, alu->fp_math_ctrl);
                     nir_def *r32 = nir_fsat(&b, s0);
                     b.fp_math_ctrl = nir_fp_fast_math;
-                    nir_def *r16 = nir_f2f16(&b, r32);
+                    nir_def *r16 = narrow(r32);
                     nir_def_replace(&alu->def, r16);
-                    narrowed_f32_map[r16] = r32;
-                    blk_cache[r16] = r32;
+                    keep(narrowed_f32_map, r16, r32);
                     impl_progress = true;
                 }
             }
@@ -11052,6 +11060,16 @@ bool promote_fp16_subnormal_chains(nir_shader *nir) {
             }
         }
 
+        // Exact mode: every step rounded to a half, also below 2^-14, where the sum with 0.75 has the half's last digit.
+        auto round_half = [&](nir_def *x) -> nir_def * {
+            const uint32_t saved = b.fp_math_ctrl;
+            b.fp_math_ctrl = nir_fp_no_fast_math;
+            nir_def *small = nir_fadd_imm(&b, nir_fadd_imm(&b, x, 0.75), -0.75), *big = nir_f2f32(&b, nir_f2f16_rtne(&b, x));
+            nir_def *r = nir_bcsel(&b, nir_flt_imm(&b, nir_fabs(&b, x), 0x1p-14), small, big);
+            b.fp_math_ctrl = saved;
+            return r;
+        };
+
         // 3b. Emit 32-bit ALU clones in dominance order.
         nir_foreach_block (block, impl) {
             nir_foreach_instr_safe (instr, block) {
@@ -11078,7 +11096,24 @@ bool promote_fp16_subnormal_chains(nir_shader *nir) {
                     }
                 }
                 nir_builder_instr_insert(&b, &nalu->instr);
-                f32_map[&alu->def] = &nalu->def;
+                nir_def *res = &nalu->def;
+                if (alu->fp_math_ctrl & nir_fp_no_transform) {
+                    switch (alu->op) {
+                    case nir_op_ffma: {  // like the chip's, rounded twice
+                        nalu->op = nir_op_fmul;
+                        nir_def *c = nir_ssa_for_alu_src(&b, nalu, 2);
+                        nir_instr_clear_src(&nalu->instr, &nalu->src[2].src);
+                        res = nir_fadd(&b, round_half(res), c);
+                        res = round_half(res);
+                        break;
+                    }
+                    case nir_op_fadd: case nir_op_fsub: case nir_op_fmul: case nir_op_fdiv: case nir_op_frcp: case nir_op_fsqrt: case nir_op_frsq:
+                        res = round_half(res);
+                        break;
+                    default: break;
+                    }
+                }
+                f32_map[&alu->def] = res;
             }
         }
 

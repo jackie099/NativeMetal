@@ -2982,6 +2982,19 @@ private:
         c1 = nir_ior_imm(&b_, c0, 1);
     }
 
+    // LLVM's fast-math flags of one instruction. MTLMathModeSafe sets none, MTLMathModeRelaxed all but nnan and ninf.
+    static nir_fp_math_control fp_control(uint32_t flags) {
+        enum : uint32_t { kFast = 0x01u, kNoNan = 0x02u, kNoInf = 0x04u, kNoSignedZero = 0x08u, kReassoc = 0x80u };
+        uint32_t ctrl = nir_fp_fast_math;
+        if ((flags & kFast) == 0u) {
+            if ((flags & kNoNan) == 0u) ctrl |= nir_fp_preserve_nan;
+            if ((flags & kNoInf) == 0u) ctrl |= nir_fp_preserve_inf;
+            if ((flags & kNoSignedZero) == 0u) ctrl |= nir_fp_preserve_signed_zero;
+            if ((flags & kReassoc) == 0u) ctrl |= nir_fp_no_reassoc | nir_fp_no_transform;
+        }
+        return static_cast<nir_fp_math_control>(ctrl);
+    }
+
     // i128 and vectors of it: LLVM turns `x.zw` of a ulong4 into bitcast <2 x i128>, extractelement, bitcast. Such a value is a vector
     // of 64-bit halves here. Only casts, extractelement, constant shifts and and/or/xor know them; everything else refuses the type.
     bool wide_int_halves(uint32_t tid, uint32_t &halves) const {
@@ -3153,43 +3166,72 @@ private:
         return sLegacy;
     }
 
+    // Where one component of a float value comes from, behind sign changes, shuffles, inserts and extracts. LLVM moves those freely:
+    // it multiplies once and spreads the result, and writes -(a * 3.0) as a * -3.0. A constant is its magnitude.
+    struct Lane {
+        uint32_t id, lane;
+        bool neg, constant;
+        bool is(const Lane &o) const { return id == o.id && lane == o.lane && constant == o.constant; }
+    };
+    Lane trace_lane(uint32_t id, uint32_t lane) {
+        Lane at{id, lane, false, false};
+        for (int steps = 0; steps < 32; ++steps) {
+            if (const AirConstant *c = cur_mod_->lookup_constant(cur_fn_, at.id)) {
+                nir_def *d = materialize_constant(*cur_fn_, *c).ssa;
+                uint64_t bits = 0u;
+                if (!d || d->bit_size != 32u || at.lane >= d->num_components || !eval_const_u64(d, bits, at.lane)) return at;
+                return {static_cast<uint32_t>(bits) & 0x7fffffffu, 0u, at.neg != ((bits >> 31) & 1u), true};
+            }
+            const AirInst *n = cur_fn_ ? cur_fn_->get_inst(at.id) : nullptr;
+            if (!n) return at;
+            auto index = [&](uint32_t operand, uint32_t place, uint32_t &out) -> bool {  // a component of a constant
+                const AirConstant *c = cur_mod_->lookup_constant(cur_fn_, operand);
+                if (!c) return false;
+                if (c->kind == ValueKind::ConstDataSeq) return place < c->data.size() && (out = static_cast<uint32_t>(c->data[place]), true);
+                if (c->kind == ValueKind::ConstAggregate) {
+                    if (place >= c->elems.size() || !(c = cur_mod_->lookup_constant(cur_fn_, c->elems[place]))) return false;
+                }
+                out = c->kind == ValueKind::ConstInt ? static_cast<uint32_t>(c->int_val) : 0u;
+                return c->kind == ValueKind::ConstInt || c->kind == ValueKind::ConstNull;
+            };
+            uint32_t i = 0u;
+            if (n->kind == InstKind::UnOp && !n->operands.empty()) {  // fneg is the only one
+                at.neg = !at.neg;
+                at.id = n->operands[0];
+            } else if (n->kind == InstKind::ExtractElement && n->operands.size() >= 2u && index(n->operands[1], 0u, i)) {
+                at.id = n->operands[0];
+                at.lane = i;
+            } else if (n->kind == InstKind::InsertElement && n->operands.size() >= 3u && index(n->operands[2], 0u, i)) {
+                at.id = n->operands[at.lane == i ? 1 : 0];
+                if (at.lane == i) at.lane = 0u;
+            } else if (n->kind == InstKind::ShuffleVector && n->operands.size() >= 3u && index(n->operands[2], at.lane, i)) {
+                const AirInst *first = cur_fn_->get_inst(n->operands[0]);
+                const uint32_t places = first && first->type_id < cur_mod_->types.size() && cur_mod_->types[first->type_id].kind == TypeKind::Vector
+                                            ? held_places(first->type_id) : 0u;
+                if (!places) return at;
+                at.id = n->operands[i < places ? 0 : 1];
+                at.lane = i < places ? i : i - places;
+            } else {
+                return at;
+            }
+        }
+        return at;
+    }
+
     // fma(a, b, -(a * b)) is exactly what rounding took from the product, the base of all double-float arithmetic. `mad` rounds the
     // product too and gives 0. So compute it from halves of the operands (Dekker): products of 12-bit halves are exact, and every sum
     // here is. Other uses of fma keep `mad`, whose result is off by the rounding of the product only. nullptr: not this case.
     // Compares the instructions, not the NIR: the product is often in another block and then comes back from a variable.
     nir_def *product_error(const AirInst &call, nir_def *a, nir_def *b, nir_def *c) {
         if (a->bit_size != 32u || call.operands.size() < 3u) return nullptr;
-        bool neg = false;  // of a * b * c
-        auto strip_neg = [&](uint32_t id) -> uint32_t {
-            const AirInst *n = cur_fn_ ? cur_fn_->get_inst(id) : nullptr;
-            while (n && n->kind == InstKind::UnOp && !n->operands.empty()) {  // fneg is the only one
-                neg = !neg;
-                id = n->operands[0];
-                n = cur_fn_->get_inst(id);
-            }
-            return id;
-        };
-        const AirInst *mul = cur_fn_ ? cur_fn_->get_inst(strip_neg(call.operands[2])) : nullptr;
-        if (!mul || mul->kind != InstKind::BinOp || mul->opcode != 2 || mul->operands.size() < 2u) return nullptr;
-        const uint32_t x = strip_neg(mul->operands[0]), y = strip_neg(mul->operands[1]);
-        const uint32_t u = strip_neg(call.operands[0]), v = strip_neg(call.operands[1]);
-        auto same = [&](uint32_t i, uint32_t j, bool &flip) -> bool {  // LLVM writes -(a * 3.0) as a * -3.0
-            if (i == j) return true;
-            const AirConstant *ci = cur_mod_->lookup_constant(cur_fn_, i), *cj = cur_mod_->lookup_constant(cur_fn_, j);
-            nir_def *di = ci ? materialize_constant(*cur_fn_, *ci).ssa : nullptr, *dj = cj ? materialize_constant(*cur_fn_, *cj).ssa : nullptr;
-            if (!di || !dj || di->num_components != dj->num_components) return false;
-            bool equal = true, opposite = true;
-            for (unsigned k = 0u; k < di->num_components; ++k) {
-                uint64_t vi = 0u, vj = 0u;
-                if (!eval_const_u64(di, vi, k) || !eval_const_u64(dj, vj, k)) return false;
-                equal = equal && vi == vj;
-                opposite = opposite && vi == (vj ^ 0x80000000u);
-            }
-            if (opposite) flip = !flip;
-            return equal || opposite;
-        };
-        bool straight = neg, crossed = neg;
-        if (!(same(u, x, straight) && same(v, y, straight) && straight) && !(same(u, y, crossed) && same(v, x, crossed) && crossed)) return nullptr;
+        for (uint32_t k = 0u; k < a->num_components; ++k) {
+            const Lane p = trace_lane(call.operands[2], k), u = trace_lane(call.operands[0], k), v = trace_lane(call.operands[1], k);
+            const AirInst *mul = cur_fn_ ? cur_fn_->get_inst(p.id) : nullptr;
+            if (!mul || mul->kind != InstKind::BinOp || mul->opcode != 2 || mul->operands.size() < 2u) return nullptr;
+            const Lane x = trace_lane(mul->operands[0], p.lane), y = trace_lane(mul->operands[1], p.lane);
+            const bool same = (u.is(x) && v.is(y)) || (u.is(y) && v.is(x));
+            if (!same || !(p.neg ^ x.neg ^ y.neg ^ u.neg ^ v.neg)) return nullptr;  // c = -(a * b)
+        }
         const auto saved = b_.fp_math_ctrl;
         b_.fp_math_ctrl = nir_fp_exact;
         nir_def *ah = nir_iand_imm(&b_, a, 0xfffff000u), *bh = nir_iand_imm(&b_, b, 0xfffff000u);
@@ -6824,9 +6866,9 @@ private:
     }
 
     // f32 to half. Metal rounds to nearest, the plain conversion cuts off. The exact one cannot be merged into the arithmetic before it
-    // (+1.3 % code in QuartzCore's shaders), so only kernels get it: a drawn colour differs by less than one step of 8 bits.
+    // (+1.3 % code in QuartzCore's shaders), so only kernels and exact mode get it: a drawn colour differs by less than one step of 8 bits.
     nir_def *to_half(nir_def *x) {
-        return b_.shader->info.stage == MESA_SHADER_COMPUTE ? nir_f2f16_rtne(&b_, x) : nir_f2f16(&b_, x);
+        return b_.shader->info.stage == MESA_SHADER_COMPUTE || !cur_mod_->fast_math_enabled ? nir_f2f16_rtne(&b_, x) : nir_f2f16(&b_, x);
     }
 
     // float to integer. Apple's GPUs saturate, also to 8 bits; the hardware has no conversion to 8 bits and would keep the low byte.
@@ -9205,6 +9247,9 @@ private:
         }
         if (starts_with(op, "air.fract.") && a0()) {
             out.ssa = nir_ffract(&b_, a0());
+            if (b_.fp_math_ctrl & nir_fp_preserve_inf) {  // 0 for infinity, not inf - floor(inf)
+                out.ssa = nir_bcsel(&b_, nir_feq_imm(&b_, nir_fabs(&b_, a0()), INFINITY), nir_imm_zero(&b_, a0()->num_components, a0()->bit_size), out.ssa);
+            }
             return true;
         }
         if ((starts_with(op, "air.sin.") || starts_with(op, "llvm.sin.")) && a0()) {
@@ -9405,14 +9450,25 @@ private:
                     }
                 }
             }
+            // As in C: pow(x, 0) = 1 even for 0, infinity and NaN; an odd y keeps the sign of x, another whole y drops it, a fraction makes
+            // NaN of a negative x. Exact mode adds the sign of -0 and what infinity does.
+            const bool exact = !cur_mod_->fast_math_enabled;
+            nir_def *zero = nir_imm_floatN_t(&b_, 0.0, bs), *one = nir_imm_floatN_t(&b_, 1.0, bs);
+            nir_def *inf = nir_imm_floatN_t(&b_, INFINITY, bs), *nan_v = nir_imm_floatN_t(&b_, NAN, bs);
             nir_def *mag = nir_fexp2(&b_, nir_fmul(&b_, y, nir_flog2(&b_, nir_fabs(&b_, x))));
-            nir_def *is_neg = nir_flt(&b_, x, nir_imm_floatN_t(&b_, 0.0, bs));
-            nir_def *is_int = nir_feq(&b_, y, nir_ftrunc(&b_, y));
-            nir_def *half_y = nir_fmul(&b_, y, nir_imm_floatN_t(&b_, 0.5, bs));
-            nir_def *is_odd = nir_fneu(&b_, half_y, nir_ftrunc(&b_, half_y));
-            nir_def *nan_v = nir_imm_floatN_t(&b_, std::numeric_limits<double>::quiet_NaN(), bs);
-            nir_def *neg_res = nir_bcsel(&b_, is_int, nir_bcsel(&b_, is_odd, nir_fneg(&b_, mag), mag), nan_v);
-            out.ssa = nir_bcsel(&b_, is_neg, neg_res, mag);
+            nir_def *is_neg = nir_flt(&b_, x, zero), *is_int = nir_feq(&b_, y, nir_ftrunc(&b_, y)), *is_one = nir_feq(&b_, y, zero);
+            nir_def *half_y = nir_fmul(&b_, y, nir_imm_floatN_t(&b_, 0.5, bs)), *is_odd = nir_fneu(&b_, half_y, nir_ftrunc(&b_, half_y));
+            nir_def *res;
+            if (exact) {
+                nir_def *signed_mag = nir_ior(&b_, mag, nir_iand_imm(&b_, x, uint64_t(1) << (bs - 1u)));
+                res = nir_bcsel(&b_, nir_iand(&b_, is_int, is_odd), signed_mag, mag);
+                res = nir_bcsel(&b_, nir_iand(&b_, nir_iand(&b_, is_neg, nir_fneu(&b_, x, nir_fneg(&b_, inf))), nir_inot(&b_, is_int)), nan_v, res);
+                nir_def *minus = nir_iand(&b_, nir_feq(&b_, x, nir_fneg(&b_, one)), nir_feq(&b_, nir_fabs(&b_, y), inf));
+                is_one = nir_ior(&b_, is_one, nir_ior(&b_, nir_feq(&b_, x, one), minus));
+            } else {
+                res = nir_bcsel(&b_, is_neg, nir_bcsel(&b_, is_int, nir_bcsel(&b_, is_odd, nir_fneg(&b_, mag), mag), nan_v), mag);
+            }
+            out.ssa = nir_bcsel(&b_, is_one, one, res);
             return true;
         }
         if (starts_with(op, "air.fmod.") && a0() && a1()) {
@@ -10865,13 +10921,8 @@ private:
         }
         // Metal Shading Language allows FP contraction (fmul+fadd -> fma/mad) by default even
         // when fast_math is disabled (#pragma STDC FP_CONTRACT ON), matching SPIR-V/Vulkan unless
-        // NoContraction is explicitly requested. Keep nir_fp_no_reassoc | nir_fp_no_transform when
-        // fast_math is off, without setting nir_fp_no_contract so ir3 emits mad.f32/mad.f16.
-        static constexpr nir_fp_math_control kNoFastMathAllowContract =
-            static_cast<nir_fp_math_control>(nir_fp_no_reassoc | nir_fp_no_transform);
-        b_.fp_math_ctrl = (inst.flags != 0 || cur_mod_->fast_math_enabled)
-            ? nir_fp_fast_math
-            : kNoFastMathAllowContract;
+        // NoContraction is explicitly requested; ir3 emits mad.f32/mad.f16, which round twice like mul and add.
+        b_.fp_math_ctrl = cur_mod_->fast_math_enabled ? nir_fp_fast_math : fp_control(inst.flags);
         AirVal res;
         res.type_id = inst.type_id;
 
@@ -10898,7 +10949,9 @@ private:
                         case 0: res.ssa = nir_fadd(&b_, a, c); break;
                         case 1: res.ssa = nir_fsub(&b_, a, c); break;
                         case 2: res.ssa = nir_fmul(&b_, a, c); break;
-                        case 3: case 4: res.ssa = nir_fdiv(&b_, a, c); break;
+                        // half: in 32 bits, where the quotient is exact enough to be rounded once (fast mode: ir3_pipeline.cpp, with what surrounds it)
+                        case 3: case 4: res.ssa = a->bit_size == 16u && !cur_mod_->fast_math_enabled
+                                                      ? to_half(nir_fdiv(&b_, nir_f2f32(&b_, a), nir_f2f32(&b_, c))) : nir_fdiv(&b_, a, c); break;
                         case 5: case 6: res.ssa = nir_frem(&b_, a, c); break;
                         default: return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported FP BinOp " + std::to_string(inst.opcode));
                     }
