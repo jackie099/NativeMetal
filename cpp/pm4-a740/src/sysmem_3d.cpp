@@ -995,14 +995,16 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         const char *e = getenv("NATIVE_METAL_DISABLE_A750_GENERIC_CLEAR");
         return e && e[0] != '\0' && e[0] != '0';
     }();
-    const bool use_a750_generic_clear = writer.is_a750() && !sDisableA750GenericClear;
+    // The A725 does it too (Mesa 7a43431e65). Full screen: colour 98 -> 78 us, colour and depth 281 -> 89 us, R32Float 189 -> 68 us; one byte per pixel is slower.
+    const bool a725 = writer.chip_id() == NM_ADRENO725_CHIP_ID;
+    const bool use_a750_generic_clear = pl.reserved <= 1u && !sDisableA750GenericClear && (writer.is_a750() || a725);
     bool color_uses_generic_clear[8] = {};
     bool gen_color_clear = false;
     const uint32_t eff_samples = pl.sample_count > 0u ? pl.sample_count : 1u;
     for (uint32_t i = 0; i < pl.color_count; ++i) {
         const auto &att = pl.colors[i];
         if (att.pixel_format != NM_FMT_NONE && att.load_action == NM_LOAD_ACTION_CLEAR &&
-            use_a750_generic_clear &&
+            use_a750_generic_clear && !(a725 && sysmem_color_bpp(att.pixel_format) == 1u) &&
             can_use_a750_generic_clear_color(att, pl.render_width, pl.render_height, eff_samples)) {
             color_uses_generic_clear[i] = true;
             gen_color_clear = true;
