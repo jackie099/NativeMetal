@@ -2587,6 +2587,34 @@ bool exceeds_ir3_spill_matrix_budget(const nir_shader *nir,
     return false;
 }
 
+// A variable index into an array of N elements becomes a tree of N branches. That is fast for short arrays, but a program with hundreds of such accesses
+// grows to 100,000 instructions and more. Arrays whose trees would be too large together stay whole and go to private memory. Returns the cost by variable.
+std::unordered_map<nir_variable *, uint64_t> indirect_array_costs(nir_shader *nir) {
+    std::unordered_map<nir_variable *, uint64_t> cost;
+    nir_foreach_function_impl(impl, nir) nir_foreach_block(block, impl) nir_foreach_instr(instr, block) {
+        if (instr->type != nir_instr_type_intrinsic) continue;
+        nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+        if (in->intrinsic != nir_intrinsic_load_deref && in->intrinsic != nir_intrinsic_store_deref) continue;
+        nir_deref_instr *d = nir_src_as_deref(in->src[0]);
+        if (!nir_deref_mode_is(d, nir_var_function_temp)) continue;
+        uint64_t leaves = 1u;
+        for (; d && d->deref_type != nir_deref_type_var; d = nir_deref_instr_parent(d)) {
+            if (d->deref_type == nir_deref_type_array && !nir_src_is_const(d->arr.index)) leaves *= glsl_get_length(nir_deref_instr_parent(d)->type);
+        }
+        if (d && leaves > 1u) cost[d->var] += leaves * glsl_get_vector_elements(glsl_without_array(d->var->type));
+    }
+    return cost;
+}
+
+struct ArraysToScratch { const std::unordered_map<nir_variable *, uint64_t> *cost; uint64_t limit; };
+void only_costly_arrays_to_scratch(struct util_dynarray *vars, void *data) {
+    const auto *a = static_cast<const ArraysToScratch *>(data);
+    util_dynarray_foreach (vars, nir_variable *, v) {
+        const auto it = a->cost->find(*v);
+        (*v)->data.pass_flags = it != a->cost->end() && it->second > a->limit;
+    }
+}
+
 // Greatest-fixed-point pass that collapses closed SSA cycles of `phi`, `csel`, `mov`, `vec`,
 // and `pack`/`unpack` instructions whose only external inputs are `nir_undef`.
 // Mesa's `nir_opt_remove_phis` only inspects one phi at a time and `nir_opt_undef` refuses to
@@ -6025,7 +6053,12 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
     // Lower runtime-indexed local arrays up to 128 elements to if-else trees (eliminates
     // MERGEDREGS half-reg `r<a0.x + K>` hazards and avoids private-memory spilling on FP32 arrays).
     if (!exec_list_is_empty(&nir_shader_get_entrypoint(nir)->locals)) {
-        if (nir_lower_indirect_derefs_to_if_else_trees(nir, nir_var_function_temp, 128)) {
+        static const uint64_t s_tree_limit = []() { const char *e = std::getenv("NM_AIR_ARRAY_TREE_LIMIT"); return e && e[0] ? std::strtoull(e, nullptr, 10) : 512ull; }();
+        const auto costs = indirect_array_costs(nir);
+        const ArraysToScratch to_scratch{&costs, s_tree_limit};
+        bool lowered = nir_lower_vars_to_scratch_global(nir, glsl_get_natural_size_align_bytes, only_costly_arrays_to_scratch, const_cast<ArraysToScratch *>(&to_scratch));
+        lowered |= nir_lower_indirect_derefs_to_if_else_trees(nir, nir_var_function_temp, 128);
+        if (lowered) {
             nir_opt_deref(nir);
             nir_opt_copy_prop_vars(nir);
             nir_opt_dead_write_vars(nir);
