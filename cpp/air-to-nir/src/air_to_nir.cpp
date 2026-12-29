@@ -2271,7 +2271,13 @@ private:
         const AirType &et = cur_mod_->types[etid];
         if (et.kind == TypeKind::Opaque) {
             if (et.name.find("texture") != std::string::npos || et.name.find("depth") != std::string::npos) {
-                return base.kind == PtrKind::Texture;
+                if (base.kind != PtrKind::Texture) return false;
+                if (base.is_null_tex || base.is_promoted_tp_argbuf || base.is_resource_array_ptr) return true;
+                // A texture of another type is never the one that is looked up (it cannot take this call's coordinates either)
+                uint32_t dim = 2u;
+                bool is_array = false, is_depth = false;
+                parse_tex_type_from_opaque_name(et.name, dim, is_array, is_depth);
+                return base.tex_dim == dim && base.tex_array == is_array && base.tex_depth == is_depth;
             }
             if (et.name.find("sampler") != std::string::npos) {
                 return base.kind == PtrKind::Sampler || base.kind == PtrKind::InlineSampler;
@@ -7859,7 +7865,11 @@ private:
 
             // A read_write texture in a shader with texture.fence(): the read must see what this thread wrote, and txf goes
             // through the texture cache (and may be merged with an earlier read). An image load does neither.
-            if (opts_.bindless && !is_ms && (rtex_ptr.access & NM_AIR_ACCESS_WRITE) && uses_texture_fence()) {
+            // For a texture of an argument buffer only the call says that it is read_write: its last argument is the access (3).
+            uint64_t access = 0;
+            const bool writable = (rtex_ptr.access & NM_AIR_ACCESS_WRITE) ||
+                                  (rtex_ptr.kind == PtrKind::GlobalAddr && args.back().ssa && eval_const_u64(args.back().ssa, access) && access == 3u);
+            if (opts_.bindless && !is_ms && writable && uses_texture_fence()) {
                 struct _nir_bindless_image_load_indices li{};
                 li.image_dim = dim;
                 li.image_array = is_array;

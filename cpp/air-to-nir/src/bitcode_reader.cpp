@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace nm::air {
 
@@ -2144,6 +2146,123 @@ uint32_t AirModule::struct_field_offset(uint32_t struct_tid, uint32_t field_idx)
     return off;
 }
 
+// The optimiser copies a texture, sampler or pointer that lies in a struct of thread memory as an i64, and makes a pointer of it again
+// (inttoptr) where it is used, maybe in another block. A number does not say which binding it is: load it as the pointer that it is.
+class HandleLoads {
+  public:
+    HandleLoads(const AirModule &m, AirFunction &f) : m_(m), f_(f) {}
+
+    void run() {
+        std::vector<AirInst *> casts;
+        for (AirBasicBlock &bb : f_.blocks) {
+            for (AirInst &i : bb.insts) {
+                if (i.kind == InstKind::Cast && i.opcode == 10u && !i.operands.empty() && is_pointer(i.type_id)) casts.push_back(&i);
+            }
+        }
+        for (AirInst *c : casts) {
+            std::unordered_set<uint32_t> seen;
+            if (!possible(c->operands[0], c->type_id, seen)) continue;
+            c->operands[0] = pointer_for(c->operands[0], c->type_id);
+            c->opcode = 11u; // now a bitcast from the pointer to its own type
+        }
+        if (!added_.empty()) insert();
+    }
+
+  private:
+    struct Added {
+        uint32_t after = 0; // value after whose instruction it goes
+        AirInst inst;
+    };
+
+    uint32_t type_of(uint32_t v) const {
+        const AirValueRef *r = m_.lookup_value(&f_, v);
+        return r ? r->type_id : UINT32_MAX;
+    }
+    bool is_pointer(uint32_t t) const { return t < m_.types.size() && m_.types[t].kind == TypeKind::Pointer; }
+    bool is_zero_or_undef(uint32_t v) const {
+        const AirConstant *c = m_.lookup_constant(&f_, v);
+        return c && (c->kind == ValueKind::ConstNull || c->kind == ValueKind::ConstUndef || c->kind == ValueKind::ConstPoison ||
+                     (c->kind == ValueKind::ConstInt && c->int_val == 0u));
+    }
+
+    bool possible(uint32_t v, uint32_t t, std::unordered_set<uint32_t> &seen) const {
+        if (is_zero_or_undef(v) || !seen.insert(v).second) return true;
+        const AirInst *i = f_.get_inst(v);
+        if (!i) return false;
+        if (i->kind == InstKind::Load) {
+            if (i->is_volatile || i->operands.empty()) return false;
+            const uint32_t from = type_of(i->operands[0]);
+            const uint32_t to = m_.types[t].elem_type;
+            const bool opaque = !m_.types[t].is_opaque_ptr && to < m_.types.size() && m_.types[to].kind == TypeKind::Opaque;
+            return is_pointer(from) && (m_.types[from].addr_space == 0u || opaque);
+        }
+        if (i->kind == InstKind::Cast) return i->opcode == 9u && is_pointer(type_of(i->operands[0])); // ptrtoint
+        if (i->kind == InstKind::Phi) {
+            return std::all_of(i->phi.begin(), i->phi.end(), [&](const AirPhiIncoming &p) { return possible(p.val_id, t, seen); });
+        }
+        if (i->kind == InstKind::Select && i->operands.size() >= 3u) {
+            return possible(i->operands[1], t, seen) && possible(i->operands[2], t, seen); // operand 0 is the condition
+        }
+        return false;
+    }
+
+    uint32_t add_value(ValueKind kind, uint32_t t, uint32_t index) {
+        f_.local_values.push_back({kind, t, index});
+        return f_.local_value_base + static_cast<uint32_t>(f_.local_values.size()) - 1u;
+    }
+
+    uint32_t pointer_for(uint32_t v, uint32_t t) {
+        const std::pair<uint32_t, uint32_t> key{v, t};
+        if (const auto it = made_.find(key); it != made_.end()) return it->second;
+        if (is_zero_or_undef(v)) {
+            AirConstant null;
+            null.kind = ValueKind::ConstNull;
+            null.type_id = t;
+            f_.local_constants.push_back(std::move(null));
+            return made_[key] = add_value(ValueKind::ConstNull, t, static_cast<uint32_t>(f_.local_constants.size()) - 1u);
+        }
+        AirInst i = *f_.get_inst(v);
+        f_.inst_locs.emplace_back(0u, 0u); // filled in by insert()
+        i.type_id = t;
+        if (i.kind == InstKind::Cast) i.opcode = 11u; // from the pointer that the number was made of
+        i.value_id = made_[key] = add_value(ValueKind::Instruction, t, static_cast<uint32_t>(f_.inst_locs.size()) - 1u);
+        for (AirPhiIncoming &p : i.phi) p.val_id = pointer_for(p.val_id, t);
+        if (i.kind == InstKind::Select) {
+            i.operands[1] = pointer_for(i.operands[1], t);
+            i.operands[2] = pointer_for(i.operands[2], t);
+        }
+        added_.push_back({v, std::move(i)});
+        return made_[key];
+    }
+
+    void insert() {
+        for (AirBasicBlock &bb : f_.blocks) {
+            std::vector<AirInst> insts;
+            insts.reserve(bb.insts.size());
+            for (AirInst &i : bb.insts) {
+                const uint32_t v = i.value_id;
+                insts.push_back(std::move(i));
+                if (v == 0u) continue;
+                for (Added &a : added_) {
+                    if (a.after == v) insts.push_back(std::move(a.inst));
+                }
+            }
+            bb.insts = std::move(insts);
+        }
+        for (uint32_t b = 0; b < f_.blocks.size(); ++b) {
+            for (uint32_t n = 0; n < f_.blocks[b].insts.size(); ++n) {
+                const uint32_t v = f_.blocks[b].insts[n].value_id;
+                if (v >= f_.local_value_base) f_.inst_locs[f_.local_values[v - f_.local_value_base].index] = {b, n};
+            }
+        }
+    }
+
+    const AirModule &m_;
+    AirFunction &f_;
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> made_; // (number, pointer type) -> pointer
+    std::vector<Added> added_;
+};
+
 bool parse_air_bitcode(const uint8_t *data, size_t size, AirModule &out, std::string &err) {
     out = AirModule{};
     const uint8_t *bc_ptr = nullptr;
@@ -2153,6 +2272,7 @@ bool parse_air_bitcode(const uint8_t *data, size_t size, AirModule &out, std::st
     }
     BitcodeParser parser(bc_ptr, bc_size, out);
     if (!parser.run(err)) return false;
+    for (AirFunction &f : out.functions) HandleLoads(out, f).run();
     out.precompute_type_layouts();
     return true;
 }
