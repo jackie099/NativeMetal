@@ -894,7 +894,7 @@ NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
                                       const NmRenderPassAttachmentDesc &src_msaa,
                                       const NmRenderPassAttachmentDesc &dst_1x,
                                       uint32_t render_w, uint32_t render_h,
-                                      uint32_t sample_count);
+                                      uint32_t sample_count, uint32_t layer = 0u);
 
 // Dynamic render-encoder state category bitmask for emit_metal_default_dynamic_state()
 // and per-tile GMEM dynamic state reset (avoids re-emitting untouched categories on tiles k >= 1).

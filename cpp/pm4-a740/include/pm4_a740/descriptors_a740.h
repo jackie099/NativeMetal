@@ -129,6 +129,7 @@ typedef struct NmA740TextureDescParams {
     uint64_t ubwc_flag_va;       /* Explicit UBWC flag plane VA for multi-mip / sub-mip / sub-slice UBWC views (0 => legacy bo_va=gpu_va) */
     uint32_t ubwc_flag_pitch;    /* Explicit UBWC flag row pitch in bytes (64B aligned when ubwc_flag_va != 0) */
     uint32_t ubwc_flag_array_pitch; /* Explicit UBWC flag layer stride in bytes (4 KiB aligned when ubwc_flag_va != 0) */
+    uint32_t min_layer_size_bytes; /* 3D: bytes of one plane of the last level of the whole texture, for views that begin or end at another level (0 => this is the whole texture) */
 } NmA740TextureDescParams;
 
 typedef struct NmA740SamplerDescParams {

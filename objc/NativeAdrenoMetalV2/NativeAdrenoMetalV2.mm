@@ -4759,7 +4759,7 @@ struct NMV2YCbCrCscPipeline {
     NMV2Lock _ycbcrLock;
     id<MTLComputePipelineState> _ycbcrToRgbPso;
     BOOL _ycbcrPsoFailed;
-    NSMutableDictionary<NSNumber *, NSArray *> *_dsResolveStates; // under _ycbcrLock; see nm_v2_ds_resolve_state
+    NSMutableDictionary<NSNumber *, NSArray *> *_dsResolveStates; // under _ycbcrLock; see nm_v2_ds_resolve_state and nm_v2_draw_mipmaps
     NSMutableArray *_ycbcrRgbCache; // bounded LRU of NMV2YcbcrRgbEntry (cap 16)
     NMV2Lock _lastRtQueueLock;      // Leaf lock ONLY for _lastRtRenderQueue (never nested!)
     std::atomic<uintptr_t> _lastRtRenderQueuePtr;
@@ -20052,6 +20052,7 @@ static inline void nm_v2_cube_desc_as_layers(uint32_t *d) {
                     (p.depth_or_layers > 1u) || (p.tex_type == NM_A740_TEX_3D) ||
                     (p.tex_type == NM_A740_TEX_CUBE) || (_layout != NM_LAYOUT_LINEAR);
                 p.array_pitch_bytes = needsExplicitArrayPitch ? _layerSizeBytes : 0u;
+                p.min_layer_size_bytes = [self _smallest3DPlane];
                 p.chroma_midpoint_x = 1;
                 p.chroma_midpoint_y = 1;
                 memcpy(swiz, _swizzle, sizeof(swiz));
@@ -20100,6 +20101,14 @@ static inline void nm_v2_cube_desc_as_layers(uint32_t *d) {
         }
     }
     return NO;
+}
+// Planes of a 3D texture shrink with the levels until the tiling allows no less; the chip has to know where that ends, also in a view.
+- (uint32_t)_smallest3DPlane {
+    if (_desc.textureType != MTLTextureType3D || !_hasMipLayout || _mipLayout.mip_levels == 0u) return 0u;
+    const uint32_t last = _mipLayout.mip_levels - 1u;
+    const NSUInteger levelsBelow = last > _baseMipLevel ? last - _baseMipLevel : 0u;
+    const NSUInteger planes = MAX((NSUInteger)_desc.depth >> levelsBelow, (NSUInteger)1);
+    return (uint32_t)(_mipLayout.level_size[last] / planes);
 }
 - (BOOL)_packA740DescriptorForMipLevel:(uint32_t)mipLevel outDwords:(uint32_t[16])outDwords {
     return [self _packA740DescriptorForMipLevel:mipLevel
@@ -20187,6 +20196,7 @@ static inline void nm_v2_cube_desc_as_layers(uint32_t *d) {
                     (_desc.textureType == MTLTextureType3D && _mipLayout.level_size[absLevel] > 0u && p.depth_or_layers > 0u)
                         ? (uint32_t)(_mipLayout.level_size[absLevel] / (uint64_t)p.depth_or_layers)
                         : _mipLayout.layer_size_bytes;
+                p.min_layer_size_bytes = [self _smallest3DPlane];
                 layoutValid = YES;
             }
         }
@@ -20756,6 +20766,15 @@ static inline BOOL nm_v2_has_16bit_tiled63_view_hazard(MTLTextureDescriptor *des
     }
 }
 
+// Each format is compressed its own way, before Adreno 750. A view with another format, for which Metal wants PixelFormatView (sRGB
+// needs none), would read nonsense; Apple's chips do not compress such textures either. And a render pass cannot be told the distance
+// between the layers of a compressed level when other levels lie between them.
+static inline BOOL nm_v2_color_ubwc_hazard(MTLTextureDescriptor *desc, NSUInteger mips, NSUInteger layers, uint32_t chipId) {
+    if (mips > 1 && layers > 1) return YES;
+    return chipId != NM_ADRENO750_CHIP_ID &&
+           ((desc.usage & MTLTextureUsagePixelFormatView) != 0 || desc.usage == MTLTextureUsageUnknown);
+}
+
 static inline BOOL nm_v2_small_cs_tile63_enabled(uint32_t chipId) {
     static const int sEnv = []() -> int {
         const char *e = getenv("NM_A750_SMALL_CS_TILE63");
@@ -20852,7 +20871,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
         const BOOL isSmallHeapRt =
             ((uint64_t)desc.width * (uint64_t)desc.height) < 32768ULL;
         const BOOL wantUbwc =
-            !sDisableHeapUbwc && !isSmallHeapRt &&
+            !sDisableHeapUbwc && !isSmallHeapRt && !nm_v2_color_ubwc_hazard(desc, mips, slices, chipId) &&
             ((isRt && (!isStorage || !sDisableHeapStorageUbwc)) ||
              (!isRt && isStorage && allowHeapCsOnlyUbwc && !isSmallCsOnly));
         if (wantUbwc) {
@@ -20876,7 +20895,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     const BOOL isSmallHeapMipRt =
         ((uint64_t)desc.width * (uint64_t)desc.height) < 32768ULL;
     if (nm_v2_multimip_ubwc_enabled() && !sDisableHeapUbwc && !isSmallHeapMipRt &&
-        (mips > 1 || slices > 1) &&
+        (mips > 1 || slices > 1) && !nm_v2_color_ubwc_hazard(desc, mips, slices, chipId) &&
         nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
         (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless || sharedRtAllowed) &&
         desc.width >= NM_A740_UBWC_MIN_WIDTH && desc.height >= 16 &&
@@ -28405,6 +28424,36 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
     return lease;
 }
 
+// Depth and stencil with several samples cannot be cleared when drawing directly, and tiles hold one layer only: before a layered pass
+// such slices are cleared one by one.
+static MTLRenderPassDescriptor *nm_v2_clear_smoothed_layers(id<MTLCommandBuffer> cb, MTLRenderPassDescriptor *desc) {
+    MTLRenderPassDepthAttachmentDescriptor *d = desc.depthAttachment;
+    MTLRenderPassStencilAttachmentDescriptor *s = desc.stencilAttachment;
+    const BOOL clearD = d.texture.sampleCount > 1u && d.loadAction == MTLLoadActionClear;
+    const BOOL clearS = s.texture.sampleCount > 1u && s.loadAction == MTLLoadActionClear;
+    if (!clearD && !clearS) return desc;
+    for (NSUInteger layer = 0; layer < desc.renderTargetArrayLength; ++layer) {
+        MTLRenderPassDescriptor *one = [MTLRenderPassDescriptor new];
+        one.depthAttachment.texture = d.texture;
+        one.depthAttachment.level = d.level;
+        one.depthAttachment.slice = d.slice + layer;
+        one.depthAttachment.clearDepth = d.clearDepth;
+        one.depthAttachment.loadAction = d.loadAction;
+        one.depthAttachment.storeAction = MTLStoreActionStore;
+        one.stencilAttachment.texture = s.texture;
+        one.stencilAttachment.level = s.level;
+        one.stencilAttachment.slice = s.slice + layer;
+        one.stencilAttachment.clearStencil = s.clearStencil;
+        one.stencilAttachment.loadAction = s.loadAction;
+        one.stencilAttachment.storeAction = MTLStoreActionStore;
+        [[cb renderCommandEncoderWithDescriptor:one] endEncoding];
+    }
+    desc = [desc copy];
+    if (clearD) desc.depthAttachment.loadAction = MTLLoadActionLoad;
+    if (clearS) desc.stencilAttachment.loadAction = MTLLoadActionLoad;
+    return desc;
+}
+
 @implementation NMV2CommandBuffer
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalCommandBuffer"; }
 - (id<MTLDevice>)device { return _device; }
@@ -33686,6 +33735,7 @@ static void nm_v2_ws_ubwc_before_write(NMV2CommandBuffer *cb, NMV2Texture *tex, 
         }
         return nil;
     }
+    if (desc.renderTargetArrayLength > 1u) desc = nm_v2_clear_smoothed_layers(self, desc);
 
     NmV2RenderPassDesc rp{};
     // Phase 3 Layer 2: default to GMEM Binning & Resolve (breaking m2v's 0% GMEM wall).
@@ -33708,6 +33758,25 @@ static void nm_v2_ws_ubwc_before_write(NMV2CommandBuffer *cb, NMV2Texture *tex, 
     NSUInteger passTextureCount = 0u;
     const uint32_t renderArrayLen = (uint32_t)desc.renderTargetArrayLength;
     const uint32_t resolveCopyLayers = renderArrayLen ? renderArrayLen : 1u;
+    NmV2LayerStrides layerStrides{};
+    // A layered pass draws to `renderArrayLen` slices of one level: a view of all of them, so that each is tracked, and the distance between them.
+    // `plane`: of a depth and stencil texture with several levels, whose two planes are attached as textures of their own.
+    const auto layeredView = [renderArrayLen](NMV2Texture *t, NSUInteger level, NSUInteger slice, uint32_t *stride,
+                                              MTLPixelFormat plane = MTLPixelFormatInvalid) -> NMV2Texture * {
+        const NSUInteger slices = nm_v2_total_slices_for_desc(t->_desc);
+        if (renderArrayLen <= 1u || slice >= slices) return nil;
+        if (!t->_hasMipLayout && !t->_hasUbwcMipLayout && level == 0u && slice == 0u) {
+            *stride = t->_layerSizeBytes;
+            return t;
+        }
+        id<MTLTexture> v = [t newTextureViewWithPixelFormat:plane ? plane : t.pixelFormat
+                                                textureType:t->_desc.sampleCount > 1 ? MTLTextureType2DMultisampleArray : MTLTextureType2DArray
+                                                     levels:NSMakeRange(level, 1)
+                                                     slices:NSMakeRange(slice, MIN((NSUInteger)renderArrayLen, slices - slice))];
+        if (![v isKindOfClass:[NMV2Texture class]]) return nil;
+        *stride = ((NMV2Texture *)v)->_layerSizeBytes;
+        return (NMV2Texture *)v;
+    };
     NMV2SingleSampleResolveCopy ssResolveCopies[10]{};
     uint32_t ssResolveCount = 0u;
     BOOL depthDirectSwapped = NO;
@@ -33808,7 +33877,7 @@ static void nm_v2_ws_ubwc_before_write(NMV2CommandBuffer *cb, NMV2Texture *tex, 
             [self _recordLinearAnchorUse:tex];
         }
         const BOOL is3dAtt = (tex->_descPodValid && tex->_cachedTexType == MTLTextureType3D);
-        if (is3dAtt && (att.level > 0 || att.depthPlane > 0)) {
+        if (is3dAtt && (att.level > 0 || att.depthPlane > 0 || (renderArrayLen > 1u && tex->_hasMipLayout))) {
             const NSUInteger lw = (tex->_desc.width >> att.level) ? (tex->_desc.width >> att.level) : 1;
             const NSUInteger lh = (tex->_desc.height >> att.level) ? (tex->_desc.height >> att.level) : 1;
             const NSUInteger ld = (tex->_desc.depth >> att.level) ? (tex->_desc.depth >> att.level) : 1;
@@ -33830,8 +33899,10 @@ static void nm_v2_ws_ubwc_before_write(NMV2CommandBuffer *cb, NMV2Texture *tex, 
             }
             const uint64_t sliceStride = [tex _sliceStrideForMipLevel:att.level pitch:lvlPitch height:lh];
             const uint64_t planeOff = lvlOff + (uint64_t)att.depthPlane * sliceStride;
-            const uint64_t planeBytes = (sliceStride <= tex->_res.size_bytes - planeOff)
-                ? sliceStride : (tex->_res.size_bytes - planeOff);
+            const uint64_t passBytes = sliceStride * MIN((uint64_t)MAX(renderArrayLen, 1u), (uint64_t)(ld - att.depthPlane));
+            const uint64_t planeBytes = (passBytes <= tex->_res.size_bytes - planeOff)
+                ? passBytes : (tex->_res.size_bytes - planeOff);
+            if (renderArrayLen > 1u) layerStrides.colors[i] = (uint32_t)sliceStride;
             NmV2Device *rdev = nm_v2_dev_ptr(tex->_device, tex->_backendBox);
             NmV2ResourceInfo viewInfo{};
             const uint16_t vfmt = tex->_nmPixelFormat ? tex->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)tex->_desc.pixelFormat);
@@ -33865,6 +33936,8 @@ static void nm_v2_ws_ubwc_before_write(NMV2CommandBuffer *cb, NMV2Texture *tex, 
             subTex->_hwSampleCount = nm_v2_tex_hw_sample_count(tex);
             memcpy(subTex->_swizzle, tex->_swizzle, sizeof(subTex->_swizzle));
             tex = subTex;
+        } else if (NMV2Texture *layers = layeredView(tex, att.level, att.slice, &layerStrides.colors[i])) {
+            tex = layers;
         } else if (att.level > 0 || att.slice > 0) {
             id<MTLTexture> subTex = [tex newTextureViewWithPixelFormat:tex.pixelFormat
                                                            textureType:MTLTextureType2D
@@ -33975,6 +34048,8 @@ static void nm_v2_ws_ubwc_before_write(NMV2CommandBuffer *cb, NMV2Texture *tex, 
                         return nil;
                     }
                     rtex = nil;
+                } else if (NMV2Texture *layers = layeredView(rtex, att.resolveLevel, att.resolveSlice, &layerStrides.resolves[i])) {
+                    rtex = layers;
                 } else if (att.resolveLevel > 0 || att.resolveSlice > 0) {
                     const NSUInteger viewSlices = (resolveCopyLayers > 1u) ? (NSUInteger)resolveCopyLayers : 1u;
                     const MTLTextureType viewType = (viewSlices > 1u) ? MTLTextureType2DArray : MTLTextureType2D;
@@ -34126,7 +34201,8 @@ static void nm_v2_ws_ubwc_before_write(NMV2CommandBuffer *cb, NMV2Texture *tex, 
                 (((uint32_t)depthAtt.slice & NM_ATT_FLAG_UBWC_SLICE_MASK) << NM_ATT_FLAG_UBWC_SLICE_SHIFT) |
                 (((uint32_t)totalDepthSlices & NM_ATT_FLAG_UBWC_LAYERS_MASK) << NM_ATT_FLAG_UBWC_LAYERS_SHIFT);
         } else if (dtex->_hasD32S8MipPlanes) {
-            id<MTLTexture> subD = [dtex newTextureViewWithPixelFormat:MTLPixelFormatDepth32Float
+            id<MTLTexture> subD = layeredView(dtex, depthAtt.level, depthAtt.slice, &layerStrides.depth, MTLPixelFormatDepth32Float);
+            if (!subD) subD = [dtex newTextureViewWithPixelFormat:MTLPixelFormatDepth32Float
                                                           textureType:MTLTextureType2D
                                                                levels:NSMakeRange(depthAtt.level, 1)
                                                                slices:NSMakeRange(depthAtt.slice, 1)];
@@ -34139,6 +34215,8 @@ static void nm_v2_ws_ubwc_before_write(NMV2CommandBuffer *cb, NMV2Texture *tex, 
                 return nil;
             }
             dtex = (NMV2Texture *)subD;
+        } else if (NMV2Texture *layers = layeredView(dtex, depthAtt.level, depthAtt.slice, &layerStrides.depth)) {
+            dtex = layers;
         } else if (depthAtt.level > 0 || depthAtt.slice > 0) {
             id<MTLTexture> subD = [dtex newTextureViewWithPixelFormat:dtex.pixelFormat
                                                           textureType:MTLTextureType2D
@@ -34328,7 +34406,8 @@ static void nm_v2_ws_ubwc_before_write(NMV2CommandBuffer *cb, NMV2Texture *tex, 
         }
         NMV2Texture *stex = (NMV2Texture *)stencilAtt.texture;
         if (stex->_hasD32S8MipPlanes) {
-            id<MTLTexture> subS = [stex newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8
+            id<MTLTexture> subS = layeredView(stex, stencilAtt.level, stencilAtt.slice, &layerStrides.stencil, MTLPixelFormatX32_Stencil8);
+            if (!subS) subS = [stex newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8
                                                           textureType:MTLTextureType2D
                                                                levels:NSMakeRange(stencilAtt.level, 1)
                                                                slices:NSMakeRange(stencilAtt.slice, 1)];
@@ -34341,6 +34420,8 @@ static void nm_v2_ws_ubwc_before_write(NMV2CommandBuffer *cb, NMV2Texture *tex, 
                 return nil;
             }
             stex = (NMV2Texture *)subS;
+        } else if (NMV2Texture *layers = layeredView(stex, stencilAtt.level, stencilAtt.slice, &layerStrides.stencil)) {
+            stex = layers;
         } else if (stencilAtt.level > 0 || stencilAtt.slice > 0) {
             id<MTLTexture> subS = [stex newTextureViewWithPixelFormat:stex.pixelFormat
                                                           textureType:MTLTextureType2D
@@ -34832,6 +34913,7 @@ static void nm_v2_ws_ubwc_before_write(NMV2CommandBuffer *cb, NMV2Texture *tex, 
         return nil;
     }
 
+    if (renderArrayLen > 1u) (void)nm_v2_batch_set_layer_strides(_batch, &layerStrides);
     for (uint32_t gi = 0u; gi < gpuRotClearCount; ++gi) {
         if (gpuRotClearRoots[gi]) {
             gpuRotClearRoots[gi]->_gpuRotLogicalInitialized = YES;
@@ -37998,6 +38080,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         destinationOffset:destinationOffset destinationBytesPerRow:destinationBytesPerRow
  destinationBytesPerImage:destinationBytesPerImage options:MTLBlitOptionNone];
 }
+static BOOL nm_v2_draw_mipmaps(NMV2CommandBuffer *cb, NMV2Texture *tex, NSUInteger mips);
+
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
     if (![texture isKindOfClass:[NMV2Texture class]] || !_cmdBuf || !_cmdBuf->_batch) return;
     NMV2Texture *tex = (NMV2Texture *)texture;
@@ -38026,6 +38110,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         return;
     }
     const uint32_t slices = (uint32_t)nm_v2_total_slices_for_desc(tex->_desc);
+    // The 2D engine cannot average planes, and the plan works the layout out anew, which is another one for a view of an array.
+    if (tex->_desc.textureType == MTLTextureType3D || (slices > 1u && tex->_parentTexture)) {
+        if (!nm_v2_draw_mipmaps(_cmdBuf, tex, mips)) {
+            NMV2_LOCK(_cmdBuf) {
+                if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"generateMipmapsForTexture: drawing the levels failed");
+            }
+        }
+        return;
+    }
     {
         std::vector<NMV2CmdPhysAccess> texAcc;
         nm_v2_append_texture_accesses(texAcc, tex, YES);
@@ -40486,6 +40579,72 @@ static NSArray *nm_v2_ds_resolve_state(id<MTLDevice> dev, NMV2DeviceState *st, M
         st->_dsResolveStates[key] = made;
     }
     return made;
+}
+
+// Every level is drawn from the one above in one pass, a triangle for each plane or slice; the linear filter does the averaging.
+static BOOL nm_v2_draw_mipmaps(NMV2CommandBuffer *cb, NMV2Texture *tex, NSUInteger mips) {
+    id<MTLDevice> dev = cb.device;
+    NMV2DeviceState *st = nm_v2_state(dev);
+    if (!st) return NO;
+    const BOOL is3D = tex->_desc.textureType == MTLTextureType3D;
+    NSNumber *key = @((1ULL << 40) | ((uint64_t)is3D << 32) | (uint64_t)tex.pixelFormat);
+    NSArray *state = nil;
+    NMV2_LOCK_RAW(st->_ycbcrLock) { state = st->_dsResolveStates[key]; }
+    if (!state) {
+        static NSString *const kSrc =
+            @"#include <metal_stdlib>\n"
+            @"using namespace metal;\n"
+            @"struct V { float4 p [[position]]; uint z [[render_target_array_index]]; };\n"
+            @"struct F { float4 p [[position]]; uint z [[render_target_array_index]]; };\n"
+            @"vertex V nm_mip_vs(uint i [[vertex_id]], uint n [[instance_id]]) { return {float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1), n}; }\n"
+            @"fragment float4 nm_mip_3d(F v [[stage_in]], constant float3 &size [[buffer(0)]], texture3d<float> t [[texture(0)]],\n"
+            @"                          sampler s [[sampler(0)]]) { return t.sample(s, float3(v.p.xy, v.z + 0.5) / size); }\n"
+            @"fragment float4 nm_mip_2d(F v [[stage_in]], constant float3 &size [[buffer(0)]], texture2d_array<float> t [[texture(0)]],\n"
+            @"                          sampler s [[sampler(0)]]) { return t.sample(s, v.p.xy / size.xy, v.z); }\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:kSrc options:nil error:&err];
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"nm_mip_vs"];
+        pd.fragmentFunction = [lib newFunctionWithName:is3D ? @"nm_mip_3d" : @"nm_mip_2d"];
+        pd.colorAttachments[0].pixelFormat = tex.pixelFormat;
+        pd.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
+        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+        sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
+        id<MTLRenderPipelineState> pso = pd.fragmentFunction ? [dev newRenderPipelineStateWithDescriptor:pd error:&err] : nil;
+        id<MTLSamplerState> smp = [dev newSamplerStateWithDescriptor:sd];
+        if (!pso || !smp) {
+            nm_v2_oslog_err("mipmap pipeline failed: %s", err ? err.localizedDescription.UTF8String : "unknown");
+            return NO;
+        }
+        state = @[ pso, smp ];
+        NMV2_LOCK_RAW(st->_ycbcrLock) {
+            if (!st->_dsResolveStates) st->_dsResolveStates = [NSMutableDictionary new];
+            st->_dsResolveStates[key] = state;
+        }
+    }
+    const NSUInteger slices = is3D ? 1u : nm_v2_total_slices_for_desc(tex->_desc);
+    for (NSUInteger level = 1; level < mips; ++level) {
+        const NSUInteger layers = is3D ? MAX((NSUInteger)tex->_desc.depth >> level, (NSUInteger)1) : slices;
+        const float size[4] = {(float)MAX((NSUInteger)tex->_desc.width >> level, (NSUInteger)1),
+                               (float)MAX((NSUInteger)tex->_desc.height >> level, (NSUInteger)1), (float)layers, 0.0f};
+        id<MTLTexture> from = [tex newTextureViewWithPixelFormat:tex.pixelFormat textureType:is3D ? MTLTextureType3D : MTLTextureType2DArray
+                                                          levels:NSMakeRange(level - 1, 1) slices:NSMakeRange(0, slices)];
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor new];
+        rp.colorAttachments[0].texture = tex;
+        rp.colorAttachments[0].level = level;
+        rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rp.renderTargetArrayLength = layers;
+        id<MTLRenderCommandEncoder> e = from ? [cb renderCommandEncoderWithDescriptor:rp] : nil;
+        if (!e) return NO;
+        [e setRenderPipelineState:state[0]];
+        [e setFragmentBytes:size length:sizeof(size) atIndex:0];
+        [e setFragmentTexture:from atIndex:0];
+        [e setFragmentSamplerState:state[1] atIndex:0];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:layers];
+        [e endEncoding];
+    }
+    return YES;
 }
 
 static void nm_v2_resolve_depth_stencil(NMV2CommandBuffer *cb, const NMV2SingleSampleResolveCopy *depth,
@@ -46893,7 +47052,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         desc.width >= NM_A740_UBWC_MIN_WIDTH &&
         ((isDepthStencil && nm_v2_is_depth_ubwc_format(fmt) && (isPrivOrMem || isSharedRtUbwc)) ||
          is3dUbwc ||
-         (!isDepthStencil && sampleCount == 1 && desc.height >= 16 &&
+         (!isDepthStencil && sampleCount == 1 && desc.height >= 16 && !nm_v2_color_ubwc_hazard(desc, mips, layers, chipId) &&
           (isA750 || (uint64_t)desc.width * (uint64_t)desc.height >= 16384ULL) &&
           !isSmallCsOnlyColor && (isPrivOrMem || isSharedRtUbwc || isSharedSrTiled)));
     if (ubwcEligible &&
@@ -47189,7 +47348,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
             nm_v2_small_cs_tile63_enabled(chipId) &&
             desc.width <= 512 && desc.height <= 512;
         NmA740Ubwc4MipLayout ubwcMip{};
-        if (nm_v2_multimip_ubwc_enabled() && !sDisableUbwc &&
+        if (nm_v2_multimip_ubwc_enabled() && !sDisableUbwc && !nm_v2_color_ubwc_hazard(desc, mips, layers, chipId) &&
             isRtOrStorage && !isSmallCsOnlyMip && (isPrivOrMem || isSharedRtUbwc) &&
             nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
             desc.width >= NM_A740_UBWC_MIN_WIDTH && desc.height >= 16 &&

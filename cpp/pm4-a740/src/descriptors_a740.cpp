@@ -1370,6 +1370,7 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
             last_slice_size = s;
             prev_pitch = pitch_l;
         }
+        if (params->min_layer_size_bytes != 0u) last_slice_size = params->min_layer_size_bytes;
         out_dwords[3] |= A6XX_TEX_MEMOBJ_3_MIN_LAYERSZ(
             static_cast<uint32_t>(std::min<uint64_t>(last_slice_size, 15ULL * 4096ULL)));
     }

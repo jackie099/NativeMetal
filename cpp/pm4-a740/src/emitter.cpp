@@ -2153,6 +2153,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
     uint32_t active_sysmem_w = 0u;
     uint32_t active_sysmem_h = 0u;
     uint32_t active_sysmem_samples = 1u;
+    uint32_t active_sysmem_layers = 1u;
 
     auto find_token_for_va = [&](uint32_t idx, uint64_t va) -> NmResourceToken {
         NmResourceToken empty{};
@@ -8108,6 +8109,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     cur_pass_state.pass_fb_overlap = facts.fb_overlap;
                     cur_pass_state.single_prim_flush_active = raster_order_feedback;
                     active_sysmem_samples = rp.sample_count ? rp.sample_count : 1u;
+                    active_sysmem_layers = rp.reserved ? rp.reserved : 1u;
                     for (uint32_t i = 0; i < rp.color_count; ++i) {
                         if ((resolve_mask & (1u << i)) != 0u &&
                             (rp.colors[i].store_action == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
@@ -8187,10 +8189,12 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     if (st != NM_EMIT_OK) return st;
                     for (uint32_t i = 0; i < 8u; ++i) {
                         if ((active_sysmem_resolve_mask & (1u << i)) == 0u) continue;
-                        st = emit_sysmem_msaa_resolve(writer, active_sysmem_src[i], active_sysmem_dst[i],
-                                                      active_sysmem_w, active_sysmem_h,
-                                                      active_sysmem_samples);
-                        if (st != NM_EMIT_OK) return st;
+                        for (uint32_t layer = 0u; layer < active_sysmem_layers; ++layer) {
+                            st = emit_sysmem_msaa_resolve(writer, active_sysmem_src[i], active_sysmem_dst[i],
+                                                          active_sysmem_w, active_sysmem_h,
+                                                          active_sysmem_samples, layer);
+                            if (st != NM_EMIT_OK) return st;
+                        }
                     }
                     active_sysmem_resolve_mask = 0u;
                 }

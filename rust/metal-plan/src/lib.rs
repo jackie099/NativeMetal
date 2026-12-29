@@ -3388,6 +3388,47 @@ mod tests {
             let f = run(2024, true, &[(200, pure, false), (4, pure, false)]);
             assert_eq!((f.telemetry.gmem_pass_count, f.telemetry.gmem_fused_pass_count), (1, 1));
 
+            // Slices of a compressed depth array share a texture: only passes on the same slice merge, and the merged pass keeps it.
+            let shadow = crate::layout::compute_ubwc4_layout(1024, 768, PixelFormat::Depth32Float as u16, 1, 1, 3).unwrap();
+            let mut shadow_tex = make_gmem_tex(
+                2016, ADRENO740_VA_START + 0x7800_0000, 1024, 768, PixelFormat::Depth32Float, ImageLayout::Ubwc4, shadow.pixel_pitch, shadow.total_bo_bytes,
+            );
+            shadow_tex.visibility.capability_flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND;
+            let shadow_tex = reg.register_resource(shadow_tex, None, None).unwrap();
+            let slice = |i: u32| native_metal_schema::attachment_flags::HAS_UBWC_SLICE | (i << 8) | (3 << 20);
+            // Slice of each pass, layers it draws to.
+            let slices = |id: u64, passes: &[u32], layers: u32| {
+                let mut plan = CommandPlan::new(id, BackendKind::XnuAdreno, 0, flags_all | batch_flags::ALLOW_UBWC);
+                for (i, &s) in passes.iter().enumerate() {
+                    let load = if i == 0 { LoadAction::Clear } else { LoadAction::Load };
+                    let mut rp = make_rp(load, StoreAction::Store, 1024, 768);
+                    rp.depth_stencil_attachment = Some(RenderPassAttachment {
+                        texture: shadow_tex, load_action: load, store_action: StoreAction::Store, clear_value: [0; 4], resolve_texture: None,
+                    });
+                    rp.stencil_flags = slice(s);
+                    plan.begin_render_pass_with_desc_array_len(rp, true, layers).unwrap();
+                    plan.bind_render_pipeline(pso).unwrap();
+                    plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+                    plan.end_render_pass().unwrap();
+                }
+                let f = plan.freeze_to_batch(&reg, &mut CacheOwnershipTracker::default(), 1).unwrap();
+                let hdr: NmCommandBatchHeader = unsafe { core::ptr::read_unaligned(f.batch_bytes.as_ptr() as *const NmCommandBatchHeader) };
+                let first = unsafe {
+                    let cmds = f.batch_bytes.as_ptr().add(hdr.commands_offset as usize) as *const NmCommandRecord;
+                    let begin = (0..hdr.command_count as usize)
+                        .map(|i| core::ptr::read_unaligned(cmds.add(i)))
+                        .find(|c| c.opcode == CommandOpcode::BeginPass as u16)
+                        .unwrap();
+                    core::ptr::read_unaligned(f.batch_bytes.as_ptr().add(hdr.payload_offset as usize + begin.payload_offset as usize)
+                        as *const native_metal_schema::NmRenderPassBeginPayload)
+                };
+                (f.telemetry.gmem_pass_count, f.telemetry.sysmem_pass_count, first.depth_stencil.flags & !0x7f)
+            };
+            assert_eq!(slices(2025, &[1, 1], 0), (1, 0, slice(1)));
+            assert_eq!(slices(2026, &[0, 1, 2], 0), (3, 0, slice(0)));
+            // Tiles are stored for one layer only, so layered passes are drawn directly and stay apart.
+            assert_eq!(slices(2027, &[1, 1], 2), (0, 2, slice(1)));
+
             // Occlusion results. Per pass: result type, slots it counts into (the last one stays on), pipeline linkage.
             use native_metal_schema::{VisibilityResultMode as Mode, VisibilityResultType as Type};
             let vis = |id: u64, fences: bool, bufs: [NmResourceToken; 2], passes: [(Type, &[u64]); 2]| {

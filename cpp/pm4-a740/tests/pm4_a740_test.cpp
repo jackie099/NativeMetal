@@ -11246,6 +11246,80 @@ void test_sysmem_fbfetch_single_layer_ubwc_array_pitch() {
     }
 }
 
+// Levels of an array lie a whole mip chain apart: a layered pass must step by what the runtime says, not by the size of one layer, and a
+// view of small 3D levels keeps the plane size of the whole texture.
+void test_layer_distances_of_arrays_and_3d_views() {
+    const uint64_t as_gen = 803;
+    NmA740Tiled63Layout zs{}, st{};
+    assert(nm_a740_compute_tiled63_layout(64, 64, NM_FMT_DEPTH32_FLOAT, 1, 1, &zs) == NM_EMIT_OK);
+    assert(nm_a740_compute_tiled63_layout(64, 64, NM_FMT_STENCIL8, 1, 1, &st) == NM_EMIT_OK);
+    for (uint32_t apart : {0u, 0x30000u}) {
+        for (bool stencil : {false, true}) {
+            const NmA740Tiled63Layout &one = stencil ? st : zs;
+            const uint16_t format = stencil ? NM_FMT_STENCIL8 : NM_FMT_DEPTH32_FLOAT;
+            std::vector<NmResourceDescriptor> ress = {
+                make_res(1, NM_RES_TEXTURE_2D, 0x0000000109200000ULL, 0x200000ULL, as_gen, format, 64, 64, one.pixel_pitch, NM_LAYOUT_TILED_6_3),
+            };
+            NmRenderPassBeginPayload rp{};
+            rp.render_mode = NM_RENDER_MODE_SYSMEM;
+            rp.sample_count = 1;
+            rp.render_width = 64;
+            rp.render_height = 64;
+            rp.reserved = 3;  // layers
+            rp.has_depth_stencil = 1;
+            rp.depth_stencil.va = ress[0].gpu_addr.va;
+            rp.depth_stencil.size_bytes = ress[0].gpu_addr.size_bytes;
+            rp.depth_stencil.width = 64;
+            rp.depth_stencil.height = 64;
+            rp.depth_stencil.stride_bytes = one.pixel_pitch;
+            rp.depth_stencil.array_pitch_bytes = apart;
+            rp.depth_stencil.pixel_format = format;
+            rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+            rp.depth_stencil.load_action = NM_LOAD_ACTION_LOAD;
+            rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+            std::vector<uint8_t> pl(sizeof(rp));
+            std::memcpy(pl.data(), &rp, sizeof(rp));
+            NmCommandRecord bp{}, ep{};
+            bp.opcode = NM_CMD_BEGIN_PASS;
+            bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            bp.pass_id = 1;
+            bp.resource_count = 1;
+            bp.payload_bytes = sizeof(rp);
+            bp.inline_args[0] = 1;
+            bp.inline_args[1] = 1;
+            ep.opcode = NM_CMD_END_PASS;
+            ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            ep.pass_id = 1;
+            ep.inline_args[0] = 1;
+            auto batch = build_batch(as_gen, {bp, ep}, ress, {}, {}, pl);
+            NmPm4SegmentedResult res{};
+            assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, nullptr, &res) == NM_EMIT_OK);
+            const std::vector<uint32_t> words(res.words, res.words + res.word_count);
+            uint32_t v = 0;
+            assert(::last_reg_value(words, stencil ? REG_A6XX_RB_STENCIL_BUFFER_ARRAY_PITCH : REG_A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH, &v));
+            assert(v == (apart ? apart : one.layer_size) >> 6);
+            nm_pm4_a740_result_free(&res);
+        }
+    }
+
+    NmA740TextureDescParams tp{};
+    tp.gpu_va = 0x0000000109000000ULL;
+    tp.width = 16;
+    tp.height = 16;
+    tp.depth_or_layers = 8;
+    tp.stride_bytes = 256;
+    tp.array_pitch_bytes = 0x1000;
+    tp.mip_levels = 1;
+    tp.sample_count = 1;
+    tp.pixel_format = NM_FMT_RGBA8_UNORM;
+    tp.layout = NM_LAYOUT_TILED_6_3;
+    tp.tex_type = NM_A740_TEX_3D;
+    tp.min_layer_size_bytes = 0x2000;
+    uint32_t desc[16] = {};
+    assert(nm_a740_pack_texture_descriptor(&tp, desc) == NM_EMIT_OK);
+    assert((desc[3] & A6XX_TEX_MEMOBJ_3_MIN_LAYERSZ__MASK) >> A6XX_TEX_MEMOBJ_3_MIN_LAYERSZ__SHIFT == 2u);
+}
+
 // GMEM resolve clears (RB_RESOLVE_CLEAR_COLOR) must sRGB-encode R8/RG8 sRGB attachments like
 // RGBA8/BGRA8 sRGB, and a NaN clear component must pack to 0 instead of a NaN-to-integer cast.
 void test_gmem_clear_color_srgb_r8_rg8_and_nan() {
@@ -16466,6 +16540,7 @@ int main(int argc, char **argv) {
     test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order();
     test_nm02_gmem_ib2_outlining_and_guardrails();
     test_sysmem_fbfetch_single_layer_ubwc_array_pitch();
+    test_layer_distances_of_arrays_and_3d_views();
     test_gmem_clear_color_srgb_r8_rg8_and_nan();
     const char *rd_sds = (argc >= 12) ? argv[11] : nullptr;
     test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(rd_sds);

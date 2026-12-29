@@ -465,6 +465,14 @@ int32_t nm_v2_batch_begin_render_pass_ex(NmV2CommandBatch *batch, const NmV2Rend
 int32_t nm_v2_batch_set_color_store_action(NmV2CommandBatch *batch, uint32_t color_index,
                                            uint32_t store_action,
                                            const NmV2RenderAttachmentDesc *resolve_desc);
+/* Bytes between the layers of the open pass's attachments; 0: the size of one layer of the attachment's width and height. */
+typedef struct NmV2LayerStrides {
+    uint32_t colors[8];
+    uint32_t resolves[8];
+    uint32_t depth;
+    uint32_t stencil;
+} NmV2LayerStrides;
+int32_t nm_v2_batch_set_layer_strides(NmV2CommandBatch *batch, const NmV2LayerStrides *strides);
 int32_t nm_v2_batch_set_depth_store_action(NmV2CommandBatch *batch, uint32_t store_action);
 int32_t nm_v2_batch_set_stencil_store_action(NmV2CommandBatch *batch, uint32_t store_action);
 int32_t nm_v2_batch_end_render_pass(NmV2CommandBatch *batch);

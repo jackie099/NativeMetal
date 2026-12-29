@@ -818,7 +818,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     uint32_t ds_s_load = NM_LOAD_ACTION_DONT_CARE;
     uint32_t ds_s_store = NM_STORE_ACTION_DONT_CARE;
     uint64_t ds_stencil_va = 0ULL;
-    uint32_t ds_stencil_arr_pitch = 0u;
+    uint32_t ds_arr_pitch = 0u, ds_stencil_arr_pitch = 0u;  // from one layer to the next
     uint32_t ds_stencil_w = 0u;
     uint32_t ds_stencil_h = 0u;
     NmA740Tiled63Layout ds_stencil_tiled{};
@@ -869,6 +869,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
                 return ust;
             }
             ds_is_ubwc = true;
+            ds_arr_pitch = ds_ubwc.pixel_layer_size;
             if (!ds_has_sep_stencil && ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
                 uint64_t st_off = 0ULL;
                 NmEmitStatus sst = nm_a740_compute_d32s8_stencil_plane_ubwc(
@@ -892,11 +893,12 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
             if (tst != NM_EMIT_OK) {
                 return tst;
             }
+            ds_arr_pitch = ds.array_pitch_bytes ? ds.array_pitch_bytes : ds_tiled.layer_size;
             if (!ds_has_sep_stencil) {
                 if (ds_is_s8_only) {
                     ds_stencil_va = ds.va;
                     ds_stencil_tiled = ds_tiled;
-                    ds_stencil_arr_pitch = ds_tiled.layer_size;
+                    ds_stencil_arr_pitch = ds_arr_pitch;
                     ds_stencil_w = ds.width;
                     ds_stencil_h = ds.height;
                 } else if (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
@@ -910,7 +912,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
                         return NM_EMIT_ERR_BOUNDS_OVERFLOW;
                     }
                     ds_stencil_va = ds.va + st_off;
-                    ds_stencil_arr_pitch = ds_tiled.layer_size;
+                    ds_stencil_arr_pitch = ds_arr_pitch;
                     ds_stencil_w = ds.width;
                     ds_stencil_h = ds.height;
                 }
@@ -958,7 +960,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
                 if (sep_stencil->pixel_format == NM_FMT_STENCIL8) {
                     ds_stencil_va = sep_stencil->va;
                     ds_stencil_tiled = sep_base_tiled;
-                    ds_stencil_arr_pitch = sep_base_tiled.layer_size;
+                    ds_stencil_arr_pitch = sep_stencil->array_pitch_bytes ? sep_stencil->array_pitch_bytes : sep_base_tiled.layer_size;
                 } else {
                     uint64_t st_off = 0ULL;
                     NmEmitStatus sst = nm_a740_compute_d32s8_stencil_plane(
@@ -971,7 +973,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
                         return NM_EMIT_ERR_BOUNDS_OVERFLOW;
                     }
                     ds_stencil_va = sep_stencil->va + st_off;
-                    ds_stencil_arr_pitch = sep_base_tiled.layer_size;
+                    ds_stencil_arr_pitch = sep_stencil->array_pitch_bytes ? sep_stencil->array_pitch_bytes : sep_base_tiled.layer_size;
                 }
             }
             ds_stencil_w = sep_stencil->width;
@@ -1263,7 +1265,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
         if (st != NM_EMIT_OK) return st;
         if (clear_layers > 1u) {
-            st = clear_other_layers(dst_regs[0], pixel_va, dst_regs[3], ubwc ? ds_ubwc.pixel_layer_size : ds_tiled.layer_size, ds_flag_va,
+            st = clear_other_layers(dst_regs[0], pixel_va, dst_regs[3], ds_arr_pitch, ds_flag_va,
                                     dst_flag_regs[2], ubwc ? ds_ubwc.flag_layer_size : 0u);
             if (st != NM_EMIT_OK) return st;
         }
@@ -1848,14 +1850,11 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
             ? ds_stencil_va
             : (ubwc ? ds_pixel_va : ds.va);
         const uint32_t dpitch_val = ds_is_s8_only ? ds_stencil_tiled.pixel_pitch : ds.stride_bytes;
-        const uint32_t darr = ds_is_s8_only
-            ? ds_stencil_tiled.layer_size
-            : (ubwc ? ds_ubwc.pixel_layer_size : ds_tiled.layer_size);
         const auto dinfo = RB_DEPTH_BUFFER_INFO(
             A7XX, .depth_format = dfmt, .tilemode = dtile, .losslesscompen = ubwc);
         const auto gras_dinfo = GRAS_SU_DEPTH_BUFFER_INFO(A7XX, .depth_format = dfmt);
         const auto dpitch = A6XX_RB_DEPTH_BUFFER_PITCH(.rb_depth_buffer_pitch = dpitch_val);
-        const auto dapitch = A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(.rb_depth_buffer_array_pitch = darr);
+        const auto dapitch = A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(.rb_depth_buffer_array_pitch = ds_arr_pitch);
         const auto dbase = pack_A6XX_RB_DEPTH_BUFFER_BASE({.qword = pixel_va});
         const auto dflag_base = pack_A6XX_RB_DEPTH_FLAG_BUFFER_BASE({.qword = ds_flag_va});
         const auto dflag_pitch = A6XX_RB_DEPTH_FLAG_BUFFER_PITCH(
@@ -1892,8 +1891,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     }
     if (pl.has_depth_stencil && ds_has_stencil) {
         // Mesa tu_cmd_buffer.cc:832-841: separate TILE6_3 stencil plane in SYSMEM.
-        // ubwc_a740.cpp:404-418 interleaves multi-slice D32S8 as [D0 S0][D1 S1], so D32S8 slice-to-slice
-        // stencil stride equals `ds_tiled.layer_size`, while standalone S8 uses `ds_stencil_tiled.layer_size`.
+        // ubwc_a740.cpp:404-418 interleaves multi-slice D32S8 as [D0 S0][D1 S1], so its stencil slices lie as far apart as its depth slices.
         const uint32_t st_arr = ds_stencil_arr_pitch;
         const auto st_info = RB_STENCIL_BUFFER_INFO(
             A7XX, .separate_stencil = true, .tilemode = TILE6_3);
@@ -2060,7 +2058,7 @@ NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
                                       const NmRenderPassAttachmentDesc &src_msaa,
                                       const NmRenderPassAttachmentDesc &dst_1x,
                                       uint32_t render_w, uint32_t render_h,
-                                      uint32_t sample_count) {
+                                      uint32_t sample_count, uint32_t layer) {
     if ((sample_count != 2u && sample_count != 4u) ||
         render_w == 0 || render_h == 0 ||
         src_msaa.width < render_w || src_msaa.height < render_h ||
@@ -2146,8 +2144,13 @@ NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
     // Mesa fd6_pipe2swap (#225.1): tiled/UBWC always uses WZYX; linear preserves format swap.
     const enum a3xx_color_swap eff_src_sw = (src_tile != TILE6_LINEAR) ? WZYX : sw;
     const enum a3xx_color_swap eff_dst_sw = (dst_tile != TILE6_LINEAR) ? WZYX : sw;
-    const uint64_t src_pixel_va = src_ubwc ? src_ubwc_pva : src_msaa.va;
-    const uint64_t dst_pixel_va = dst_ubwc ? dst_ubwc_pva : dst_1x.va;
+    // The 2D engine knows no layers: step to this one by hand.
+    const uint64_t src_pixel_va = (src_ubwc ? src_ubwc_pva : src_msaa.va) +
+        static_cast<uint64_t>(layer) * (src_ubwc ? src_ubwc_layout.pixel_layer_size : src_msaa.array_pitch_bytes);
+    const uint64_t dst_pixel_va = (dst_ubwc ? dst_ubwc_pva : dst_1x.va) +
+        static_cast<uint64_t>(layer) * (dst_ubwc ? dst_ubwc_layout.pixel_layer_size : dst_1x.array_pitch_bytes);
+    src_ubwc_fva += static_cast<uint64_t>(layer) * src_ubwc_layout.flag_layer_size;
+    dst_ubwc_fva += static_cast<uint64_t>(layer) * dst_ubwc_layout.flag_layer_size;
 
     const uint32_t m_blit = pack_marker(RM6_BLIT2DSCALE);
     NmEmitStatus st = writer.emit_pkt7(CP_SET_MARKER, &m_blit, 1);

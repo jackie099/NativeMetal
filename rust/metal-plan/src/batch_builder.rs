@@ -365,6 +365,16 @@ impl PlanArenas {
     }
 }
 
+/// Argument of `set_layer_strides`; the same bytes as `NmV2LayerStrides` in NativeMetalV2FFI.h.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LayerStrides {
+    pub colors: [u32; 8],
+    pub resolves: [u32; 8],
+    pub depth: u32,
+    pub stencil: u32,
+}
+
 /// One recorded encoder command. `Copy` and small: variable-length or large payloads live in the
 /// owning plan's `PlanArenas` and are referenced by index / `ArenaRange`.
 #[derive(Debug, Clone, Copy)]
@@ -638,6 +648,8 @@ pub struct CommandPlan {
     /// Pass-scoped separate stencil attachments (`(pass_id, attachment)`) when a render pass
     /// pairs distinct depth and stencil textures. Empty on combined/depth-only/stencil-only passes.
     pass_separate_stencil: Vec<(u32, RenderPassAttachment)>,
+    /// See `set_layer_strides`.
+    pass_layer_strides: Vec<(u32, LayerStrides)>,
     /// Batch-scoped 32B-aligned OQ scratch buffer `(token, gpu_va, size_bytes)` for `NmPm4OqConfig`.
     oq_scratch: Option<(NmResourceToken, u64, u32)>,
     /// Commit-time patchable direct ST6_UBO entries: `(patch_id, ops_index)`.
@@ -739,6 +751,7 @@ impl CommandPlan {
             pass_use_resources: BTreeMap::new(),
             pass_visibility: Vec::new(),
             pass_separate_stencil: Vec::new(),
+            pass_layer_strides: Vec::new(),
             oq_scratch: None,
             ubo_patch_entries: Vec::new(),
             max_ib_dwords: 16384,
@@ -772,6 +785,7 @@ impl CommandPlan {
             pass_use_resources: BTreeMap::new(),
             pass_visibility: Vec::new(),
             pass_separate_stencil: Vec::new(),
+            pass_layer_strides: Vec::new(),
             oq_scratch: None,
             ubo_patch_entries: Vec::new(),
             max_ib_dwords: 16384,
@@ -827,6 +841,7 @@ impl CommandPlan {
         self.pass_use_resources.clear();
         self.pass_visibility.clear();
         self.pass_separate_stencil.clear();
+        self.pass_layer_strides.clear();
         self.oq_scratch = None;
         self.ubo_patch_entries.clear();
         self.committed = false;
@@ -1234,6 +1249,9 @@ impl CommandPlan {
             for (pid, tok, ty) in other.pass_visibility.drain(..) {
                 self.pass_visibility.push((pid + pass_bias, tok, ty));
             }
+        }
+        for (pid, strides) in other.pass_layer_strides.drain(..) {
+            self.pass_layer_strides.push((pid + pass_bias, strides));
         }
         if !other.pass_separate_stencil.is_empty() {
             self.pass_separate_stencil.reserve(other.pass_separate_stencil.len());
@@ -1664,6 +1682,14 @@ impl CommandPlan {
         if let Some(ref mut ds) = rp.depth_stencil_attachment {
             ds.store_action = store_action;
         }
+        Ok(())
+    }
+
+    /// Bytes between the layers of the open pass's attachments, where that is not the size of one layer of that width and height:
+    /// levels of an array lie a whole mip chain apart, small levels of a 3D texture keep the size of a larger one. 0: by the layout.
+    pub fn set_layer_strides(&mut self, strides: LayerStrides) -> Result<(), PlanError> {
+        self.active_pass_desc_mut()?;
+        self.pass_layer_strides.push((self.active_pass_id, strides));
         Ok(())
     }
 
@@ -4578,6 +4604,7 @@ impl CommandPlan {
         let arenas = &self.arenas;
         let pass_visibility = &self.pass_visibility;
         let pass_separate_stencil = &self.pass_separate_stencil;
+        let pass_layer_strides = &self.pass_layer_strides;
         let mut cur_pass_vis_buf_size: u64 = 0;
         let mut large_2m_color_pass_count: u32 = 0;
         // Per-op & per-pass scratch borrowed from `PrepareScratch` (zero per-batch Vec allocs).
@@ -4853,6 +4880,10 @@ impl CommandPlan {
                     bump_pass_read_synced(pass_read_synced_gen, pass_read_synced_cur_gen);
                     let vis_entry = pass_visibility_for(pass_visibility, pass_id);
                     let sep_stencil_entry = pass_separate_stencil_for(pass_separate_stencil, pass_id);
+                    let layer_strides = pass_layer_strides.iter().rev().find(|(pid, _)| *pid == pass_id).map(|(_, s)| *s).unwrap_or_default();
+                    let layer_stride = |own: u32, layout: u16, by_layout: u32| {
+                        if own != 0 && layout != ImageLayout::Ubwc4 as u16 { own } else { by_layout }
+                    };
                     let mut pay_off = 0u32;
                     let mut pay_len = 0u32;
                     att_relocs.clear();
@@ -5566,7 +5597,7 @@ impl CommandPlan {
                                     width: res_desc.width,
                                     height: res_desc.height,
                                     stride_bytes: res_desc.stride_bytes,
-                                    array_pitch_bytes: res_array_pitch,
+                                    array_pitch_bytes: layer_stride(layer_strides.resolves[i], res_desc.layout, res_array_pitch),
                                     pixel_format: res_desc.pixel_format,
                                     layout: res_desc.layout,
                                     load_action: LoadAction::DontCare as u16,
@@ -5617,7 +5648,7 @@ impl CommandPlan {
                                 width: rdesc.width,
                                 height: rdesc.height,
                                 stride_bytes: rdesc.stride_bytes,
-                                array_pitch_bytes: color_array_pitch,
+                                array_pitch_bytes: layer_stride(layer_strides.colors[i], rdesc.layout, color_array_pitch),
                                 pixel_format: rdesc.pixel_format,
                                 layout: rdesc.layout,
                                 load_action: att_eff.load_action as u16,
@@ -5799,7 +5830,11 @@ impl CommandPlan {
                                 width: rdesc.width,
                                 height: rdesc.height,
                                 stride_bytes: rdesc.stride_bytes,
-                                array_pitch_bytes: ds_array_pitch,
+                                array_pitch_bytes: layer_stride(
+                                    if rdesc.pixel_format == PixelFormat::Stencil8 as u16 { layer_strides.stencil } else { layer_strides.depth },
+                                    rdesc.layout,
+                                    ds_array_pitch,
+                                ),
                                 pixel_format: rdesc.pixel_format,
                                 layout: rdesc.layout,
                                 load_action: ds_eff.load_action as u16,
@@ -5897,7 +5932,7 @@ impl CommandPlan {
                                     width: st_rdesc.width,
                                     height: st_rdesc.height,
                                     stride_bytes: st_rdesc.stride_bytes,
-                                    array_pitch_bytes: st_array_pitch,
+                                    array_pitch_bytes: layer_stride(layer_strides.stencil, st_rdesc.layout, st_array_pitch),
                                     pixel_format: st_rdesc.pixel_format,
                                     layout: st_rdesc.layout,
                                     load_action: s_load as u16,
@@ -6068,7 +6103,10 @@ impl CommandPlan {
                                             pass_draws,
                                             has_fb_fetch_barrier,
                                         );
+                                    // Tiles are stored and resolved for one layer only; Mesa draws layered passes directly, too.
+                                    let layered = array_len > 1 && !sysmem_illegal_ds;
                                     if (tiles > 1 && has_uav_write)
+                                        || layered
                                         || ((has_midpass_barrier || fb_fetch_gmem_unsupported)
                                             && !sysmem_illegal_ds)
                                         || zero_draw_clear_sysmem
@@ -6076,6 +6114,8 @@ impl CommandPlan {
                                     {
                                         sysmem_reason = if tiles > 1 && has_uav_write {
                                             "gmem downgraded: several bins with storage writes"
+                                        } else if layered {
+                                            "gmem downgraded: layered pass"
                                         } else if fb_fetch_gmem_unsupported {
                                             "gmem downgraded: msaa or depth-only fb-fetch"
                                         } else if has_midpass_barrier && !sysmem_illegal_ds {
@@ -10624,7 +10664,12 @@ fn try_merge_gmem_pass_descs(
         }
     }
 
-    let mut merged_stencil_flags = 0u32;
+    // Slices of one compressed depth array share a texture; which one a pass draws to is in the upper flag bits.
+    let slice_bits = !(native_metal_schema::attachment_flags::HAS_UBWC_SLICE - 1);
+    if (d1.stencil_flags ^ d2.stencil_flags) & slice_bits != 0 {
+        return None;
+    }
+    let mut merged_stencil_flags = d1.stencil_flags & slice_bits;
     let mut merged_stencil_clear = d1.stencil_clear_value;
     let merged_ds = match (d1.depth_stencil_attachment, d2.depth_stencil_attachment) {
         (None, None) => {
@@ -10697,7 +10742,7 @@ fn try_merge_gmem_pass_descs(
                 {
                     return None;
                 }
-                merged_stencil_flags = attachment_flags::HAS_STENCIL_ACTIONS
+                merged_stencil_flags |= attachment_flags::HAS_STENCIL_ACTIONS
                     | ((s_load1 & attachment_flags::STENCIL_LOAD_MASK)
                         << attachment_flags::STENCIL_LOAD_SHIFT)
                     | ((s_store2 & attachment_flags::STENCIL_STORE_MASK)
@@ -11412,6 +11457,7 @@ fn fuse_legal_intra_cb_gmem_passes(
         if p1_fences == PassFences::Inner
             || p1_has_uav_write
             || p1_multi_vp
+            || arr1 > 1
             || pass_separate_stencil_for(pass_separate_stencil, pid1).is_some()
             || eval_gmem_eligible_for_fusion(d1, registry, chip_id, allow_gmem_batch, allow_ubwc_batch, fb1)
                 .is_none()

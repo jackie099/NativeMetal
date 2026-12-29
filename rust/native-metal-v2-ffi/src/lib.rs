@@ -3570,8 +3570,8 @@ fn resource_create_view_impl(
                     && view_size_bytes >= u64::from(vt.layer_size)
             });
         let d32fs8_plane_ok = parent_desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16
-            && width == parent_desc.width
-            && height == parent_desc.height
+            && width <= parent_desc.width
+            && height <= parent_desc.height
             && (byte_offset & 4095) == 0
             && view_size_bytes > 0
             && ((parent_desc.layout == ImageLayout::Tiled6_3 as u16
@@ -3586,9 +3586,14 @@ fn resource_create_view_impl(
                     1,
                 )
                 .is_some_and(|p| {
-                    p.pixel_pitch == stride_bytes && view_size_bytes >= u64::from(p.layer_size)
+                    let full = width == parent_desc.width && height == parent_desc.height;
+                    (stride_bytes == p.pixel_pitch
+                        || (!full && stride_bytes > p.pixel_pitch && stride_bytes % p.pitch_align_bytes == 0))
+                        && view_size_bytes >= u64::from(p.layer_size)
                 }))
                 || (parent_desc.layout == ImageLayout::Ubwc4 as u16
+                    && width == parent_desc.width
+                    && height == parent_desc.height
                     && ((pixel_format == PixelFormat::Depth32Float as u16
                         && view_layout == ImageLayout::Ubwc4 as u16
                         && byte_offset == 0
@@ -6975,6 +6980,26 @@ pub extern "C" fn nm_v2_batch_set_depth_store_action(
             Ok(()) => NM_V2_OK,
             Err(metal_plan::PlanError::Emit(native_metal_schema::EmitStatus::UnsupportedFeature)) => NM_V2_ERR_UNSUPPORTED,
             Err(metal_plan::PlanError::Emit(native_metal_schema::EmitStatus::InvalidArgument)) => NM_V2_ERR_INVALID_ARG,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_layer_strides(
+    batch: *mut NmV2CommandBatch,
+    strides: *const metal_plan::batch_builder::LayerStrides,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || strides.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match p.set_layer_strides(unsafe { *strides }) {
+            Ok(()) => NM_V2_OK,
             Err(_) => NM_V2_ERR_PLAN,
         }
     })
