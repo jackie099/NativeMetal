@@ -20588,15 +20588,14 @@ static inline BOOL nm_v2_compute_3d_linear_mip_layout(MTLTextureDescriptor *desc
     uint64_t minSlice3d = 0;
     uint64_t slice0 = 0;
     for (NSUInteger l = 0; l < mips; ++l) {
-        const uint32_t lw = (desc.width >> l) ? (uint32_t)(desc.width >> l) : 1u;
         const uint32_t lh = (desc.height >> l) ? (uint32_t)(desc.height >> l) : 1u;
         const uint32_t ld = (depth0 >> l) ? (uint32_t)(depth0 >> l) : 1u;
-        const uint32_t bx = (lw + bw - 1u) / bw;
         uint32_t by = (lh + bh - 1u) / bh;
         if (l == mips - 1u) {
             by = (by + 3u) & ~3u;
         }
-        const uint32_t pitch = ((bx * bpp) + 63u) & ~63u;
+        // As fdl_pitch(): the chip halves the pitch of level 0, not the width. Width 33 has a longer level 1 than 16 texels need.
+        const uint32_t pitch = l == 0 ? (((uint32_t)desc.width + bw - 1u) / bw * bpp + 63u) & ~63u : (std::max(ml.level_pitch[0] >> l, 1u) + 63u) & ~63u;
         uint64_t sliceBytes = (uint64_t)by * (uint64_t)pitch;
         if (l == 0) {
             sliceBytes = (sliceBytes + 4095ULL) & ~4095ULL;

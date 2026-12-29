@@ -1333,7 +1333,6 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
         // (using tiled pitch/height alignment when TILE6_3 + TILE_ALL).
         uint32_t bw = 1u, bh = 1u;
         tex_format_block_dims(params->pixel_format, bw, bh);
-        const uint32_t cpp = tex_format_block_bytes(params->pixel_format);
         const uint32_t pitch_align = is_tiled63 ? tiled.pitch_align_bytes : 64u;
         const uint32_t height_align = is_tiled63 ? tiled.height_align : 1u;
         uint64_t slice0 = array_pitch;
@@ -1341,18 +1340,15 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
         uint64_t last_slice_size = slice0;
         uint32_t prev_pitch = params->stride_bytes;
         for (uint32_t lvl = 1u; lvl < mips; ++lvl) {
-            const uint32_t lw = (params->width >> lvl) ? (params->width >> lvl) : 1u;
             const uint32_t lh = (params->height >> lvl) ? (params->height >> lvl) : 1u;
-            const uint32_t bx = (lw + bw - 1u) / bw;
             uint32_t by = (lh + bh - 1u) / bh;
             if (is_tiled63) {
                 by = ((by + height_align - 1u) / height_align) * height_align;
             } else if (lvl == mips - 1u) {
                 by = (by + 3u) & ~3u;
             }
-            const uint32_t pitch_l = is_tiled63
-                ? (((std::max<uint32_t>(1u, params->stride_bytes >> lvl) + pitch_align - 1u) / pitch_align) * pitch_align)
-                : (((bx * cpp) + 63u) & ~63u);
+            const uint32_t pitch_l =
+                ((std::max<uint32_t>(1u, params->stride_bytes >> lvl) + pitch_align - 1u) / pitch_align) * pitch_align;
             uint64_t s = 0;
             if (min_3d_layer_size != 0) {
                 s = min_3d_layer_size;
