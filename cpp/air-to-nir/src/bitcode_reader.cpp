@@ -778,6 +778,7 @@ private:
                         AirConstant c;
                         c.kind = ValueKind::ConstInt;
                         c.int_val = rec.vals.empty() ? 0 : static_cast<uint64_t>(decode_svbr(rec.vals[0]));
+                        for (uint64_t v : rec.vals) c.data.push_back(static_cast<uint64_t>(decode_svbr(v)));  // 64 bits each, lowest first
                         push_const(std::move(c));
                         return true;
                     }

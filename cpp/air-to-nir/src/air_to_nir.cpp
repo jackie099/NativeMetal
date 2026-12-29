@@ -2982,8 +2982,69 @@ private:
         c1 = nir_ior_imm(&b_, c0, 1);
     }
 
+    // i128 and vectors of it: LLVM turns `x.zw` of a ulong4 into bitcast <2 x i128>, extractelement, bitcast. Such a value is a vector
+    // of 64-bit halves here. Only casts, extractelement, constant shifts and and/or/xor know them; everything else refuses the type.
+    bool wide_int_halves(uint32_t tid, uint32_t &halves) const {
+        if (tid >= cur_mod_->types.size()) return false;
+        const AirType *t = &cur_mod_->types[tid];
+        uint64_t count = 1u;
+        if (t->kind == TypeKind::Vector) {
+            count = t->count;
+            if (t->elem_type >= cur_mod_->types.size() || (count != 1u && count != 2u && count != 4u)) return false;
+            t = &cur_mod_->types[t->elem_type];
+        }
+        if (t->kind != TypeKind::Integer || t->bit_width != 128u) return false;
+        halves = static_cast<uint32_t>(count) * 2u;
+        return true;
+    }
+
+    // true: `out` is done or the cast was refused through `ok`.
+    bool lower_wide_int_cast(uint32_t opcode, nir_def *s, uint32_t src_tid, uint32_t dst_tid, nir_def *&out, bool &ok) {
+        uint32_t sh = 0u, dh = 0u;
+        const bool from = wide_int_halves(src_tid, sh), to = wide_int_halves(dst_tid, dh);
+        if (!from && !to) return false;
+        uint32_t dnc = dh, dbs = 64u;
+        bool dfp = false;
+        ok = (to || get_vec_info(dst_tid, dnc, dbs, dfp)) && (!from || (s->bit_size == 64u && s->num_components == sh));
+        if (!ok) return true;
+        if (opcode == 11u && s->num_components * s->bit_size == dnc * dbs) {
+            out = nir_bitcast_vector(&b_, s, dbs);
+        } else if (opcode == 0u && sh == 2u && !to && dnc == 1u) {  // Trunc
+            nir_def *lo = nir_channel(&b_, s, 0);
+            out = dbs == 1u ? nir_i2b(&b_, nir_iand_imm(&b_, lo, 1)) : nir_u2uN(&b_, lo, dbs);
+        } else if ((opcode == 1u || opcode == 2u) && dh == 2u && !from && s->num_components == 1u && s->bit_size > 1u) {  // ZExt, SExt
+            nir_def *lo = opcode == 1u ? nir_u2u64(&b_, s) : nir_i2i64(&b_, s);
+            out = nir_vec2(&b_, lo, opcode == 1u ? nir_imm_int64(&b_, 0) : nir_ishr_imm(&b_, lo, 63));
+        } else {
+            ok = false;
+        }
+        return true;
+    }
+
+    // Shifts by a constant and and/or/xor of i128; nullptr: not supported.
+    nir_def *lower_wide_int_binop(uint32_t opcode, nir_def *a, nir_def *c) {
+        if (a->num_components != c->num_components || a->bit_size != 64u || c->bit_size != 64u) return nullptr;
+        if (opcode == 10u) return nir_iand(&b_, a, c);
+        if (opcode == 11u) return nir_ior(&b_, a, c);
+        if (opcode == 12u) return nir_ixor(&b_, a, c);
+        uint64_t n = 0u, high = 0u;
+        if ((opcode != 7u && opcode != 8u) || a->num_components != 2u || !eval_const_u64(c, n, 0) || !eval_const_u64(c, high, 1) || high != 0u || n > 127u) {
+            return nullptr;
+        }
+        if (n == 0u) return a;
+        nir_def *lo = nir_channel(&b_, a, 0), *hi = nir_channel(&b_, a, 1), *zero = nir_imm_int64(&b_, 0);
+        const int k = static_cast<int>(n);
+        if (opcode == 8u) {
+            if (k >= 64) return nir_vec2(&b_, nir_ushr_imm(&b_, hi, k - 64), zero);
+            return nir_vec2(&b_, nir_ior(&b_, nir_ushr_imm(&b_, lo, k), nir_ishl_imm(&b_, hi, 64 - k)), nir_ushr_imm(&b_, hi, k));
+        }
+        if (k >= 64) return nir_vec2(&b_, zero, nir_ishl_imm(&b_, lo, k - 64));
+        return nir_vec2(&b_, nir_ishl_imm(&b_, lo, k), nir_ior(&b_, nir_ishl_imm(&b_, hi, k), nir_ushr_imm(&b_, lo, 64 - k)));
+    }
+
     bool get_vec_info(uint32_t tid, uint32_t &ncomp, uint32_t &bit_size, bool &is_fp) const {
         if (tid >= cur_mod_->types.size()) return false;
+        if (uint32_t halves = 0u; wide_int_halves(tid, halves)) return false;
         if (is_simdgroup_matrix_type(tid)) {
             const AirType &t = cur_mod_->types[tid];
             const AirType &et = cur_mod_->types[t.elem_type];
@@ -3090,6 +3151,55 @@ private:
             return e && e[0] != '\0' && e[0] != '0';
         }();
         return sLegacy;
+    }
+
+    // fma(a, b, -(a * b)) is exactly what rounding took from the product, the base of all double-float arithmetic. `mad` rounds the
+    // product too and gives 0. So compute it from halves of the operands (Dekker): products of 12-bit halves are exact, and every sum
+    // here is. Other uses of fma keep `mad`, whose result is off by the rounding of the product only. nullptr: not this case.
+    // Compares the instructions, not the NIR: the product is often in another block and then comes back from a variable.
+    nir_def *product_error(const AirInst &call, nir_def *a, nir_def *b, nir_def *c) {
+        if (a->bit_size != 32u || call.operands.size() < 3u) return nullptr;
+        bool neg = false;  // of a * b * c
+        auto strip_neg = [&](uint32_t id) -> uint32_t {
+            const AirInst *n = cur_fn_ ? cur_fn_->get_inst(id) : nullptr;
+            while (n && n->kind == InstKind::UnOp && !n->operands.empty()) {  // fneg is the only one
+                neg = !neg;
+                id = n->operands[0];
+                n = cur_fn_->get_inst(id);
+            }
+            return id;
+        };
+        const AirInst *mul = cur_fn_ ? cur_fn_->get_inst(strip_neg(call.operands[2])) : nullptr;
+        if (!mul || mul->kind != InstKind::BinOp || mul->opcode != 2 || mul->operands.size() < 2u) return nullptr;
+        const uint32_t x = strip_neg(mul->operands[0]), y = strip_neg(mul->operands[1]);
+        const uint32_t u = strip_neg(call.operands[0]), v = strip_neg(call.operands[1]);
+        auto same = [&](uint32_t i, uint32_t j, bool &flip) -> bool {  // LLVM writes -(a * 3.0) as a * -3.0
+            if (i == j) return true;
+            const AirConstant *ci = cur_mod_->lookup_constant(cur_fn_, i), *cj = cur_mod_->lookup_constant(cur_fn_, j);
+            nir_def *di = ci ? materialize_constant(*cur_fn_, *ci).ssa : nullptr, *dj = cj ? materialize_constant(*cur_fn_, *cj).ssa : nullptr;
+            if (!di || !dj || di->num_components != dj->num_components) return false;
+            bool equal = true, opposite = true;
+            for (unsigned k = 0u; k < di->num_components; ++k) {
+                uint64_t vi = 0u, vj = 0u;
+                if (!eval_const_u64(di, vi, k) || !eval_const_u64(dj, vj, k)) return false;
+                equal = equal && vi == vj;
+                opposite = opposite && vi == (vj ^ 0x80000000u);
+            }
+            if (opposite) flip = !flip;
+            return equal || opposite;
+        };
+        bool straight = neg, crossed = neg;
+        if (!(same(u, x, straight) && same(v, y, straight) && straight) && !(same(u, y, crossed) && same(v, x, crossed) && crossed)) return nullptr;
+        const auto saved = b_.fp_math_ctrl;
+        b_.fp_math_ctrl = nir_fp_exact;
+        nir_def *ah = nir_iand_imm(&b_, a, 0xfffff000u), *bh = nir_iand_imm(&b_, b, 0xfffff000u);
+        nir_def *al = nir_fsub(&b_, a, ah), *bl = nir_fsub(&b_, b, bh);
+        nir_def *e = nir_fadd(&b_, nir_fmul(&b_, ah, bh), c);
+        e = nir_fadd(&b_, e, nir_fmul(&b_, ah, bl));
+        e = nir_fadd(&b_, e, nir_fmul(&b_, al, bh));
+        e = nir_fadd(&b_, e, nir_fmul(&b_, al, bl));
+        b_.fp_math_ctrl = saved;
+        return e;
     }
 
     static bool is_nonneg_gep_index(nir_def *d, int depth = 0) {
@@ -4692,6 +4802,16 @@ private:
     AirVal materialize_constant(const AirFunction &fn, const AirConstant &c) {
         AirVal av;
         av.type_id = c.type_id;
+        if (uint32_t halves = 0u; wide_int_halves(c.type_id, halves)) {
+            if (c.kind == ValueKind::ConstInt && halves == 2u) {
+                const int64_t lo = static_cast<int64_t>(c.int_val);
+                av.ssa = nir_vec2(&b_, nir_imm_int64(&b_, lo),
+                                  nir_imm_int64(&b_, c.data.size() > 1u ? static_cast<int64_t>(c.data[1]) : lo >> 63));
+            } else if (c.kind == ValueKind::ConstNull || c.kind == ValueKind::ConstUndef || c.kind == ValueKind::ConstPoison) {
+                av.ssa = nir_imm_zero(&b_, halves, 64u);
+            }
+            return av;  // without a value: the user of the constant refuses it
+        }
         if (c.kind == ValueKind::ConstNull) {
             AirVal zv = make_zero_val(c.type_id);
             if (zv.is_ptr) zv.ptr.is_null_or_dead_const = true;
@@ -6624,6 +6744,9 @@ private:
         if (!src.ssa) {
             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "cast on non-SSA value (opcode=" + std::to_string(opcode) + ")");
         }
+        if (bool wide_ok = false; lower_wide_int_cast(opcode, src.ssa, src.type_id, dst_tid, out.ssa, wide_ok)) {
+            return wide_ok || fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported i128 cast (opcode=" + std::to_string(opcode) + ")");
+        }
         uint32_t dnc = 1, dbs = 32;
         bool dfp = false;
         if (!get_vec_info(dst_tid, dnc, dbs, dfp)) {
@@ -6692,7 +6815,9 @@ private:
                     if (sbs == 32 && dbs == 16) { out.ssa = nir_f2f16(&b_, s); return true; }
                     if (sbs == 16 && dbs == 32) { out.ssa = nir_f2f32(&b_, s); return true; }
                 }
-                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "mismatched bitcast width");
+                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                            "mismatched bitcast width: " + std::to_string(s->num_components) + "x" + std::to_string(sbs) + " to " +
+                                std::to_string(dnc) + "x" + std::to_string(dbs));
             default:
                 return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM cast opcode " + std::to_string(opcode));
         }
@@ -8900,6 +9025,10 @@ private:
             // Match Mesa SPIR-V GLSLstd450Fma (vtn_glsl450.c:172): emit nir_ffma_weak so backends with
             // hardware ffma emit fused FMA, while Adreno 740 (has_fmad, !has_ffma) lowers cleanly to
             // hardware mad.f16 / mad.f32 without hitting unsupported nir_op_ffma!
+            if (nir_def *e = product_error(inst, a0(), a1(), a2())) {
+                out.ssa = e;
+                return true;
+            }
             out.ssa = nir_ffma_weak(&b_, a0(), a1(), a2());
             return true;
         }
@@ -10755,6 +10884,12 @@ private:
                 AirVal rv = get_val(fn, vals, inst.operands[1]);
                 if (!lv.ssa || !rv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "BinOp missing SSA operand");
                 nir_def *a = lv.ssa, *c = rv.ssa;
+                if (uint32_t halves = 0u; wide_int_halves(inst.type_id, halves)) {
+                    res.ssa = lower_wide_int_binop(inst.opcode, a, c);
+                    if (!res.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported i128 operation (opcode=" + std::to_string(inst.opcode) + ")");
+                    vals[inst.value_id] = std::move(res);
+                    return true;
+                }
                 const bool bf16 = bf16_lowering_enabled() && is_bf16_type(inst.type_id);
                 const bool fp = is_fp_type(inst.type_id) || bf16;
                 if (fp) {
@@ -11121,6 +11256,13 @@ private:
                 }
                 if (!vv.ssa || !iv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractElement missing operands");
                 const AirConstant *ic = cur_mod_->lookup_constant(&fn, inst.operands[1]);
+                if (uint32_t halves = 0u; wide_int_halves(vv.type_id, halves)) {
+                    const uint64_t lane = !ic ? halves : ic->kind == ValueKind::ConstInt ? static_cast<uint64_t>(ic->int_val) : 0u;
+                    if (lane * 2u + 1u >= vv.ssa->num_components) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "i128 ExtractElement");
+                    res.ssa = nir_channels(&b_, vv.ssa, static_cast<nir_component_mask_t>(3u << (lane * 2u)));
+                    vals[inst.value_id] = std::move(res);
+                    return true;
+                }
                 if (ic && ic->kind == ValueKind::ConstInt && ic->int_val < vv.ssa->num_components) {
                     res.ssa = nir_channel(&b_, vv.ssa, static_cast<unsigned>(ic->int_val));
                 } else if (ic && ic->kind == ValueKind::ConstNull) {
