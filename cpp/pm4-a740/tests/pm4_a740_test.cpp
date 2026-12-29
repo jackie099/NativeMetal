@@ -7483,7 +7483,7 @@ void test_run18_prim_restart_gmem_tile_reset_and_desc_fixes() {
             c.payload_bytes = sizeof(pso);
             cmds.push_back(c);
         }
-        auto add_draw_idx = [&](uint32_t index_type, uint32_t pl_off, uint32_t pl_sz) {
+        auto add_draw_idx = [&](uint32_t index_type, uint32_t pl_off, uint32_t pl_sz, uint32_t prim = NM_PRIM_TRIANGLE_STRIP) {
             NmCommandRecord c{};
             c.opcode = NM_CMD_DRAW_INDEXED_PRIMITIVES;
             c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
@@ -7493,7 +7493,7 @@ void test_run18_prim_restart_gmem_tile_reset_and_desc_fixes() {
             c.payload_offset = pl_off;
             c.payload_bytes = pl_sz;
             c.inline_args[0] = ress[3].gpu_addr.va;
-            c.inline_args[1] = (static_cast<uint64_t>(NM_PRIM_TRIANGLE_STRIP) & 0xFFFFFFFFULL) |
+            c.inline_args[1] = (static_cast<uint64_t>(prim) & 0xFFFFFFFFULL) |
                                (static_cast<uint64_t>(index_type) << 32);
             c.inline_args[2] = (16ULL) | (1ULL << 32);
             c.inline_args[3] = 0ULL;
@@ -7510,7 +7510,7 @@ void test_run18_prim_restart_gmem_tile_reset_and_desc_fixes() {
             c.inline_args[2] = 1ULL | (0ULL << 32);
             cmds.push_back(c);
         };
-        auto add_draw_idx_ind = [&](uint32_t index_type, uint32_t pl_off, uint32_t pl_sz) {
+        auto add_draw_idx_ind = [&](uint32_t index_type, uint32_t pl_off, uint32_t pl_sz, uint32_t prim = NM_PRIM_TRIANGLE_STRIP) {
             NmCommandRecord c{};
             c.opcode = NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT;
             c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
@@ -7521,7 +7521,7 @@ void test_run18_prim_restart_gmem_tile_reset_and_desc_fixes() {
             c.payload_bytes = pl_sz;
             c.inline_args[0] = ress[3].gpu_addr.va;
             c.inline_args[1] = ress[4].gpu_addr.va;
-            c.inline_args[2] = (static_cast<uint64_t>(NM_PRIM_TRIANGLE_STRIP) & 0xFFFFFFFFULL) |
+            c.inline_args[2] = (static_cast<uint64_t>(prim) & 0xFFFFFFFFULL) |
                                (static_cast<uint64_t>(index_type) << 32);
             c.inline_args[3] = 64ULL | (1ULL << 32); // max_indices=64, draw_count=1
             c.inline_args[4] = 20ULL;                // stride=20
@@ -7540,7 +7540,7 @@ void test_run18_prim_restart_gmem_tile_reset_and_desc_fixes() {
             cmds.push_back(c);
         };
 
-        // 8 draws covering default U16/U32, SPI disable, SPI custom, non-indexed, indirect indexed/non-indexed.
+        // 12 draws covering default U16/U32, SPI disable, SPI custom, non-indexed, indirect indexed/non-indexed.
         add_draw_idx(NM_INDEX_TYPE_UINT16, 0, 0);               // Draw 0: restart=1, idx=0xFFFF
         add_draw_idx(NM_INDEX_TYPE_UINT32, 0, 0);               // Draw 1: restart=1, idx=0xFFFFFFFF
         add_draw_idx(NM_INDEX_TYPE_UINT16, pr_dis_off, 8);      // Draw 2: restart=0
@@ -7549,6 +7549,10 @@ void test_run18_prim_restart_gmem_tile_reset_and_desc_fixes() {
         add_draw_idx_ind(NM_INDEX_TYPE_UINT16, 0, 0);           // Draw 5: restart=1, idx=0xFFFF
         add_draw_idx_ind(NM_INDEX_TYPE_UINT32, pr_c32_off, 8);  // Draw 6: restart=1, idx=0xCAFEBABE
         add_draw_ind();                                         // Draw 7: restart=0
+        add_draw_idx(NM_INDEX_TYPE_UINT16, 0, 0);               // Draw 8: restart=1 again, so that the next three must turn it off
+        add_draw_idx(NM_INDEX_TYPE_UINT16, 0, 0, NM_PRIM_TRIANGLE_LIST);     // Draw 9: lists have no restart, 0xFFFF is a vertex
+        add_draw_idx_ind(NM_INDEX_TYPE_UINT16, 0, 0, NM_PRIM_LINE_LIST);     // Draw 10: the same
+        add_draw_idx(NM_INDEX_TYPE_UINT16, pr_c16_off, 8, NM_PRIM_TRIANGLE_LIST); // Draw 11: unless an index was asked for
         {
             NmCommandRecord c{};
             c.opcode = NM_CMD_END_PASS;
@@ -7590,7 +7594,9 @@ void test_run18_prim_restart_gmem_tile_reset_and_desc_fixes() {
         }
         nm_pm4_a740_result_free(&res);
 
-        assert(snaps.size() == 8u);
+        assert(snaps.size() == 12u);
+        assert(snaps[8].pc_cntl == val_pc_restart_on && snaps[9].pc_cntl == 0u && snaps[9].vpc_pc_cntl == 0u && snaps[10].pc_cntl == 0u && snaps[10].vpc_pc_cntl == 0u);
+        assert(snaps[11].pc_cntl == val_pc_restart_on && snaps[11].vpc_pc_cntl == val_vpc_restart_on && snaps[11].restart_idx == 0x1234u);
         assert(snaps[0].pc_cntl == val_pc_restart_on && snaps[0].vpc_pc_cntl == val_vpc_restart_on && snaps[0].restart_idx == 0xFFFFu);
         assert(snaps[1].pc_cntl == val_pc_restart_on && snaps[1].vpc_pc_cntl == val_vpc_restart_on && snaps[1].restart_idx == 0xFFFFFFFFu);
         assert(snaps[2].pc_cntl == 0u && snaps[2].vpc_pc_cntl == 0u);

@@ -2135,6 +2135,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
         gmem_ccu_active = false;
         return NM_EMIT_OK;
     };
+    // Only strips can be cut with the largest index. In a list it is an ordinary vertex, as on a Mac (a mesh of 65536 vertices uses it).
+    auto is_strip = [](uint32_t prim) { return prim != NM_PRIM_POINT_LIST && prim != NM_PRIM_LINE_LIST && prim != NM_PRIM_TRIANGLE_LIST; };
     auto is_patch_draw = [](const NmCommandRecord &c) -> bool {
         const uint32_t pt = c.opcode == NM_CMD_DRAW_PRIMITIVES ? static_cast<uint32_t>(c.inline_args[0])
             : c.opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT     ? static_cast<uint32_t>(c.inline_args[1])
@@ -3706,15 +3708,15 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 const int32_t voff = static_cast<int32_t>(c.inline_args[3] & 0xFFFFFFFFu);
                 const uint32_t binst = static_cast<uint32_t>(c.inline_args[3] >> 32);
                 const uint64_t idx_bytes = c.inline_args[4];
-                bool pr_enable = true;
+                bool pr_enable = is_strip(prim_type);
                 bool pr_has_custom = false;
                 uint32_t pr_custom_idx = 0u;
                 if (c.payload_bytes > 0u) {
                     if (c.payload_bytes < 8u) return NM_EMIT_ERR_INVALID_ARGUMENT;
                     uint32_t pr_words[2]{};
                     std::memcpy(pr_words, payload_base + c.payload_offset, 8u);
-                    pr_enable = (pr_words[0] & NM_PRIM_RESTART_FLAG_DISABLE) == 0u;
                     pr_has_custom = (pr_words[0] & NM_PRIM_RESTART_FLAG_CUSTOM_INDEX) != 0u;
+                    pr_enable = (is_strip(prim_type) || pr_has_custom) && (pr_words[0] & NM_PRIM_RESTART_FLAG_DISABLE) == 0u;
                     pr_custom_idx = pr_words[1];
                 }
                 if (!record_only) {
@@ -3837,15 +3839,15 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 const uint32_t max_indices = static_cast<uint32_t>(c.inline_args[3] & 0xFFFFFFFFu);
                 const uint32_t draw_count = static_cast<uint32_t>(c.inline_args[3] >> 32);
                 const uint32_t stride = static_cast<uint32_t>(c.inline_args[4] & 0xFFFFFFFFu);
-                bool pr_enable = true;
+                bool pr_enable = is_strip(prim_type);
                 bool pr_has_custom = false;
                 uint32_t pr_custom_idx = 0u;
                 if (c.payload_bytes > 0u) {
                     if (c.payload_bytes < 8u) return NM_EMIT_ERR_INVALID_ARGUMENT;
                     uint32_t pr_words[2]{};
                     std::memcpy(pr_words, payload_base + c.payload_offset, 8u);
-                    pr_enable = (pr_words[0] & NM_PRIM_RESTART_FLAG_DISABLE) == 0u;
                     pr_has_custom = (pr_words[0] & NM_PRIM_RESTART_FLAG_CUSTOM_INDEX) != 0u;
+                    pr_enable = (is_strip(prim_type) || pr_has_custom) && (pr_words[0] & NM_PRIM_RESTART_FLAG_DISABLE) == 0u;
                     pr_custom_idx = pr_words[1];
                 }
                 if (!record_only) {

@@ -525,6 +525,7 @@ public:
         b_.shader->info.num_ubos = 0;
         b_.shader->info.num_ssbos = 0;
         b_.shader->info.shared_size = 0;
+        if (stage == MESA_SHADER_FRAGMENT) b_.shader->info.fs.early_fragment_tests = entry_.early_fragment_tests;
         if (is_patch()) {
             b_.shader->info.tess._primitive_mode = entry_.patch_type == 2u ? TESS_PRIMITIVE_QUADS : TESS_PRIMITIVE_TRIANGLES;
             b_.shader->info.tess.tcs_vertices_out = 1;
@@ -4207,7 +4208,34 @@ private:
             case AirArgKind::BarycentricCoord: {   // weights of the triangle's three corners
                 nir_def *ij = barycentric_at(arg.interp == AirInterpMode::NoPerspective, arg.sample_interp ? 's' : arg.centroid_interp ? 'c' : 'p', nullptr);
                 nir_def *i = nir_channel(&b_, ij, 0), *j = nir_channel(&b_, ij, 1);
-                av.ssa = cast_sysval_to_type(nir_vec3(&b_, nir_fsub(&b_, nir_fsub_imm(&b_, 1.0, i), j), i, j), tid);
+                nir_def *weight[3] = {nir_fsub(&b_, nir_fsub_imm(&b_, 1.0, i), j), i, j};
+                // The chip begins with whichever corner it likes (the smallest w, it seems) and keeps their order. Only a flat input tells which
+                // one was the first corner of the primitive. So read the position flat and at the chip's three corners: the nearest is the first.
+                // The linker connects both inputs to the vertex function's position.
+                uint32_t base[2];
+                if (!alloc_frag_input_base(base[0]) || !alloc_frag_input_base(base[1])) return false;
+                struct _nir_load_input_indices flat{};
+                flat.base = static_cast<int>(base[0]);
+                flat.range = 1;
+                flat.dest_type = nir_type_float32;
+                flat.io_semantics.location = VARYING_SLOT_TEX0;
+                flat.io_semantics.num_slots = 1;
+                nir_def *first = _nir_build_load_input(&b_, 4, 32, nir_imm_int(&b_, 0), flat);
+                nir_def *off[3];
+                for (int k = 0; k < 3; ++k) {
+                    struct _nir_load_interpolated_input_indices corner{};
+                    corner.base = static_cast<int>(base[1]);
+                    corner.dest_type = nir_type_float32;
+                    corner.io_semantics.location = VARYING_SLOT_TEX1;
+                    corner.io_semantics.num_slots = 1;
+                    nir_def *at = _nir_build_load_interpolated_input(&b_, 4, 32, nir_imm_vec2(&b_, k == 1 ? 1.f : 0.f, k == 2 ? 1.f : 0.f), nir_imm_int(&b_, 0), corner);
+                    nir_def *d = nir_fabs(&b_, nir_fsub(&b_, at, first));
+                    off[k] = nir_fadd(&b_, nir_fadd(&b_, nir_channel(&b_, d, 0), nir_channel(&b_, d, 1)), nir_fadd(&b_, nir_channel(&b_, d, 2), nir_channel(&b_, d, 3)));
+                }
+                nir_def *is1 = nir_flt(&b_, off[1], nir_fmin(&b_, off[0], off[2])), *is2 = nir_flt(&b_, off[2], nir_fmin(&b_, off[0], off[1]));
+                nir_def *c[3];
+                for (int k = 0; k < 3; ++k) c[k] = nir_bcsel(&b_, is1, weight[(k + 1) % 3], nir_bcsel(&b_, is2, weight[(k + 2) % 3], weight[k]));
+                av.ssa = cast_sysval_to_type(nir_vec3(&b_, c[0], c[1], c[2]), tid);
                 break;
             }
             case AirArgKind::FragmentInput: {
@@ -6862,6 +6890,9 @@ private:
                           bool force_local,
                           nir_def *&out_def) {
         nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
+        if (val && val->bit_size == 64u && !compiler_->info->props.has_64b_ssbo_atomics) { // A730: the write would silently do nothing
+            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "Unsupported i64 atomic operation for given target.");
+        }
         if (ptr.kind == PtrKind::PredicatedOff) {
             out_def = nir_imm_zero(&b_, val ? val->num_components : 1u, val ? val->bit_size : 32u);
             return true;

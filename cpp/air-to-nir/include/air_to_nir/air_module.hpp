@@ -360,6 +360,7 @@ struct AirEntryPointMeta {
     uint32_t max_total_threads_per_threadgroup = 0;
     uint32_t patch_type = 0;           // post-tessellation vertex function: 1 triangle, 2 quad
     uint32_t patch_control_points = 0; // per patch; 0: not declared
+    bool early_fragment_tests = false;
 };
 
 struct AirModule {

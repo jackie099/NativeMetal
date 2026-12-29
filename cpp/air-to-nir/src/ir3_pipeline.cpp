@@ -12799,7 +12799,8 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     refl.num_samp = (v->num_samp > 0) ? static_cast<uint32_t>(v->num_samp) : 0u;
     refl.fb_fetch_mask = res.meta.fb_fetch_mask;
 
-    const bool has_kill = v->has_kill || res.meta.uses_discard;
+    // [[early_fragment_tests]]: depth and stencil are done before the function runs, whatever it discards or writes (tu_cmd_buffer.cc)
+    const bool has_kill = (v->has_kill || res.meta.uses_discard) && !v->fs.early_fragment_tests;
     if (v->info.max_half_reg >= 0 || nir_uses_fp16) refl.flags |= NM_AIR_REFL_USES_FP16;
     if (res.meta.uses_bindless)    refl.flags |= NM_AIR_REFL_USES_BINDLESS;
     if (v->info.double_threadsize) refl.flags |= NM_AIR_REFL_DOUBLE_THREADSIZE;

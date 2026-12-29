@@ -482,7 +482,7 @@ const char *nm_air_compiler_revision(void) {
                                 : (no_alias ? kRevisionNoAliasRtPre : kRevisionAliasRtPre));
         // The key names the compiler, not its code: raise this with every change that can alter a shader, and bake the
         // prebuilt shaders again. Otherwise the phone goes on using shaders of the old compiler from its disk cache.
-        base += "+pong16";
+        base += "+pong17";
         const char *w128_env = std::getenv("NM_AIR_W128_MAX_REG");
         int w128_cap = 20;
         if (w128_env && w128_env[0]) {
@@ -2994,6 +2994,15 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
             const NmAirIoSlot &in = fs->inputs[i];
             if (!in.bary || !in.compmask || in.inloc >= fs->total_in) continue;
             uint32_t vs_reg = NM_AIR_INVALID_REGID;
+#ifdef NM_AIR_HAS_MESA
+            if (in.slot == VARYING_SLOT_TEX0 || in.slot == VARYING_SLOT_TEX1) { // the position again, for [[barycentric_coord]]
+                add_var(vs->vs_pos_regid, in.compmask, in.inloc, true);
+                for (uint32_t c = 0; in.slot == VARYING_SLOT_TEX0 && c < last_bit_u32(in.compmask); ++c) {
+                    set_mode2(out_link->vpc_interp_mode, in.inloc + c, kInterpFlat);
+                }
+                continue;
+            }
+#endif
             const bool has_user_tag = (std::strncmp(in.name, "user(", 5) == 0);
             const bool has_gen_tag = (std::strncmp(in.name, "generated(", 10) == 0);
             if (vs->outputs && vs->output_count > 0) {
