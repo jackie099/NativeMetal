@@ -9616,10 +9616,8 @@ private:
             nir_def *x = a0();
             const uint32_t bs = x->bit_size;
             out.ssa = nir_ffract(&b_, x);
-            // As on Apple's GPUs: in fast math a tiny negative x gives 1. In exact math min(x - floor(x), nextafter(1.0, 0.0)), and 0 for infinity.
+            // A tiny negative x gives 1, as on Apple's GPUs in fast and in exact math; the latter wants 0 for infinity
             if (b_.fp_math_ctrl & nir_fp_preserve_inf) {
-                nir_def *cap = nir_imm_floatN_t(&b_, bs == 16u ? 0.99951171875 : bs == 64u ? 0.99999999999999989 : 0.99999994039535522, bs);
-                out.ssa = nir_bcsel(&b_, nir_flt(&b_, cap, out.ssa), cap, out.ssa);
                 out.ssa = nir_bcsel(&b_, nir_feq_imm(&b_, nir_fabs(&b_, x), INFINITY), nir_imm_zero(&b_, x->num_components, bs), out.ssa);
             }
             return true;
