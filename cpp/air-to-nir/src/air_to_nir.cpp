@@ -10238,7 +10238,6 @@ private:
         }
         // Inverse trig: air.atan.* / air.atan2.* / air.asin.* / air.acos.* (covers fast_* variants)
         auto build_atan_unit = [&](nir_def *t) -> nir_def * {
-            const uint32_t bs = t->bit_size;
             nir_def *t2 = nir_fmul(&b_, t, t);
             // minimax fit on [0, 1], 1.6 ulp
             nir_def *p = polynomial(t2, {-0.333330721, 0.199926198, -0.142036438, 0.106409334, -0.0750429407, 0.0426915102, -0.0160686225, 0.00284988829});
