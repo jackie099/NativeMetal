@@ -9383,19 +9383,12 @@ private:
             }
         }
 
-        // Normalize air.fast_<op> -> air.<op> for math intrinsics without heap copies on the common path,
-        // and allow NIR fast-math algebraic transforms for explicit fast:: calls.
+        // Normalize air.fast_<op> -> air.<op> for math intrinsics without heap copies on the common path. The name alone does not allow fast math:
+        // Metal uses it in modules with exact math too, where Apple's GPUs keep infinity (fract(inf) = 0) and NaN.
         std::string normalized;
-        const bool is_fast_op = starts_with(name, "air.fast_");
-        struct FpMathCtrlScope {
-            nir_builder &b;
-            uint32_t saved;
-            ~FpMathCtrlScope() { b.fp_math_ctrl = saved; }
-        } fp_ctrl_scope{b_, b_.fp_math_ctrl};
-        if (is_fast_op) {
+        if (starts_with(name, "air.fast_")) {
             normalized.reserve(name.size() - 5);
             normalized.assign("air.").append(name, 9, std::string::npos);
-            b_.fp_math_ctrl = nir_fp_fast_math;
         }
         const std::string &op = normalized.empty() ? name : normalized;
 
